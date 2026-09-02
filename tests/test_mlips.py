@@ -114,9 +114,9 @@ def test_mlip_worker_state_b_warm_restart():
     assert extras["traj_dir"] == "/tmp"
     assert extras["traj_prefix"] == "MACE_"
     assert extras["persist_traj"] is True
-    assert (
-        "objective_spec" not in extras
-    ), "objective_spec is injected by BaseCalculator._dispatch_worker, not _request_extras"
+    assert "objective_spec" not in extras, (
+        "objective_spec is injected by BaseCalculator._dispatch_worker, not _request_extras"
+    )
 
     worker_script = adapter._run_code()
     assert 'req.get("objective_spec", [])' in worker_script
@@ -268,9 +268,9 @@ def test_state_b_dispatches_worker(tmp_path):
     # State B must not be silently skipped — worker must be called once
     mock_dw.assert_called_once()
     call_args = mock_dw.call_args[0][0]  # first positional arg: file_paths list
-    assert any(
-        "Fe2O3.vasp" in fp for fp in call_args
-    ), "State B path must be included in the worker dispatch call"
+    assert any("Fe2O3.vasp" in fp for fp in call_args), (
+        "State B path must be included in the worker dispatch call"
+    )
 
 
 def test_traj_cleanup_persist_false(tmp_path):
@@ -323,6 +323,24 @@ def test_traj_cleanup_persist_true(tmp_path):
         )
 
     traj_calls = [c for c in mock_remove.call_args_list if ".traj" in str(c)]
-    assert (
-        not traj_calls
-    ), "os.remove must NOT be called on the .traj file when persist_traj=True"
+    assert not traj_calls, (
+        "os.remove must NOT be called on the .traj file when persist_traj=True"
+    )
+
+
+def test_layer2_dependencies():
+    """Test that _layer2_dependencies reads torch packages from mlips.json if present, falling back if not."""
+    # Test fallback path (no 'torch' key exists in MACE config in mlips.json)
+    adapter = MLIPAdapter("MACE")
+    deps = adapter._layer2_dependencies()
+    assert deps == [
+        "torch==2.9.1",
+        "torch-geometric==2.7.0",
+        "ase>=3.27.0",
+        "setuptools",
+    ]
+
+    # Test reading custom torch packages from config
+    with patch.dict(adapter._config, {"torch": ["torch==2.4.0"]}):
+        deps = adapter._layer2_dependencies()
+        assert deps == ["torch==2.4.0", "ase>=3.27.0", "setuptools"]

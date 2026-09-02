@@ -989,7 +989,7 @@ class BaseCalculator:
     def _install_layer2(self, env: dict) -> None:
         """Install :meth:`layer2_dependencies` into the micro-env.
 
-        On Linux, attempts installation with the CUDA 12.6 PyTorch index
+        On Linux, attempts installation with the CUDA PyTorch index
         first and falls back to CPU-only wheels on failure.  On all other
         platforms (macOS, Windows) only CPU wheels are installed.
 
@@ -1003,12 +1003,23 @@ class BaseCalculator:
         if not deps:
             return
 
+        cuda = "cu126"
+        for dep in list(deps):
+            if dep.startswith("cuda=="):
+                cuda = dep.split("cuda==", 1)[1]
+                deps.remove(dep)
+
+        if cuda.startswith("https://"):
+            cuda_wheel_url = cuda
+        else:
+            cuda_wheel_url = f"https://download.pytorch.org/whl/{cuda}"
+
         micro_py = str(self._micro_python())
         system = platform.system().lower()
 
         if system == "linux":
             try:
-                print(f"Installing layer-2 deps with CUDA 12.6: {deps}")
+                print(f"Installing layer-2 deps with CUDA ({cuda}): {deps}")
                 sp.run(
                     [
                         self._uv_bin(),
@@ -1016,7 +1027,7 @@ class BaseCalculator:
                         "install",
                         *deps,
                         "--extra-index-url",
-                        "https://download.pytorch.org/whl/cu126",
+                        cuda_wheel_url,
                         "--python",
                         micro_py,
                     ],
@@ -1024,10 +1035,10 @@ class BaseCalculator:
                     check=True,
                     capture_output=True,
                 )
-                print("✅ Layer 2 installed (CUDA 12.6)")
+                print("✅ Layer 2 installed (CUDA)")
                 return
             except sp.CalledProcessError:
-                print("⚠️  CUDA 12.6 failed, falling back to CPU ...")
+                print("⚠️  CUDA failed, falling back to CPU ...")
 
         # Fallback: CPU for all platforms
         print(f"Installing layer-2 deps: {deps}")

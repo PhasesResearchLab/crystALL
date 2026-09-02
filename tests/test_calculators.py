@@ -213,6 +213,51 @@ class TestBaseCalculator(unittest.TestCase):
             MLIPAdapter("ORB", static=[MLIPAdapter("MACE")])
         self.assertIn("calculator_type='mlip'", str(ctx.exception))
 
+    def test_install_layer2_cuda_parsing(self) -> None:
+        """Test that _install_layer2 identifies, parses, and extracts cuda=* items."""
+        class _TestCudaCalculator(BaseCalculator):
+            name = "test-cuda"
+            objectives = ObjectiveRegistry([])
+            def _env_path(self):
+                return Path("/tmp/dummy")
+            def _run_code(self):
+                return ""
+
+        # Test case 1: cuda=cu130 is present in deps
+        calc = _TestCudaCalculator()
+        with (
+            patch.object(calc, "_layer2_dependencies", return_value=["torch==2.9.1", "cuda=cu130", "ase"]),
+            patch("platform.system", return_value="Linux"),
+            patch.object(calc, "_micro_python", return_value="/dummy/python"),
+            patch.object(calc, "_uv_bin", return_value="/dummy/uv"),
+            patch("subprocess.run") as mock_run
+        ):
+            calc._install_layer2({})
+
+            mock_run.assert_called_once()
+            called_args = mock_run.call_args[0][0]
+            self.assertIn("torch==2.9.1", called_args)
+            self.assertIn("ase", called_args)
+            self.assertNotIn("cuda=cu130", called_args)
+            self.assertIn("https://download.pytorch.org/whl/cu130", called_args)
+
+        # Test case 2: no cuda=* item present (fallback to cu126)
+        calc = _TestCudaCalculator()
+        with (
+            patch.object(calc, "_layer2_dependencies", return_value=["torch==2.9.1", "ase"]),
+            patch("platform.system", return_value="Linux"),
+            patch.object(calc, "_micro_python", return_value="/dummy/python"),
+            patch.object(calc, "_uv_bin", return_value="/dummy/uv"),
+            patch("subprocess.run") as mock_run
+        ):
+            calc._install_layer2({})
+
+            mock_run.assert_called_once()
+            called_args = mock_run.call_args[0][0]
+            self.assertIn("torch==2.9.1", called_args)
+            self.assertIn("ase", called_args)
+            self.assertIn("https://download.pytorch.org/whl/cu126", called_args)
+
 
 class TestBaseCalculatorSchemaGuards(unittest.TestCase):
     """Tests for the adapter schema guards introduced in TODO_260429_Adapter_Schema_Guards.

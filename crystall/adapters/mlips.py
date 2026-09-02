@@ -160,8 +160,7 @@ class MLIPAdapter(BaseCalculator):
         config = _load_mlips_config()
         if model_name not in config:
             raise ValueError(
-                f"Model '{model_name}' not found in mlips.json. "
-                f"Available: {list(config.keys())}"
+                f"Model '{model_name}' not found. Available: {list(config.keys())}"
             )
         self._model_name = model_name
         self._config = config[model_name]
@@ -403,12 +402,10 @@ class MLIPAdapter(BaseCalculator):
         Returns:
             List[str]: List of package dependencies to install.
         """
-        return [
-            "torch==2.9.1",
-            "torch-geometric==2.7.0",
-            "ase>=3.27.0",
-            "setuptools",
-        ]
+        torch_packages = self._config.get(
+            "torch", ["torch==2.9.1", "torch-geometric==2.7.0"]
+        )
+        return torch_packages + ["ase>=3.27.0", "setuptools"]
 
     def _layer3_setup_commands(self) -> List[str]:
         """Return setup commands with config values and format variables substituted.
@@ -960,6 +957,7 @@ def main():
 
     # ── ISIF mapping ────────────────────────────────────────────────
     isif_settings = {
+       -1: {"fix_atoms": True,  "constant_volume": True,  "hydrostatic_strain": True},
         2: {"fix_atoms": False, "constant_volume": True,  "hydrostatic_strain": True},
         3: {"fix_atoms": False, "constant_volume": False, "hydrostatic_strain": False},
         4: {"fix_atoms": False, "constant_volume": True,  "hydrostatic_strain": False},
