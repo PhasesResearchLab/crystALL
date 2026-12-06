@@ -132,7 +132,13 @@ class TestUPETDosWorkerSemantics:
             upet_calc_mock = MagicMock(PETMADDOSCalculator=MockCalculator)
 
             with patch.dict(
-                "sys.modules", {"upet": upet_mock, "upet.calculator": upet_calc_mock}
+                "sys.modules",
+                {
+                    "ase": mock_env["ase"],
+                    "ase.io": mock_env["ase"].io,
+                    "upet": upet_mock,
+                    "upet.calculator": upet_calc_mock,
+                },
             ):
                 # Execute worker code
                 exec_globals = {}

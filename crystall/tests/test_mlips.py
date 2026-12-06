@@ -215,11 +215,10 @@ def test_run_on_directory_state_a_skips_worker(tmp_path):
     adapter._print_results_section = MagicMock()
 
     with patch.object(adapter, "_dispatch_worker", return_value=[]) as mock_dw:
-        with patch("ase.io.write"):  # avoid actual file write for re-export
-            adapter.run_on_directory(
-                str(tmp_path / "structs"),
-                results_dir=str(results_dir),
-            )
+        adapter.run_on_directory(
+            str(tmp_path / "structs"),
+            results_dir=str(results_dir),
+        )
         mock_dw.assert_not_called()
 
 
@@ -313,8 +312,6 @@ def test_traj_cleanup_persist_true(tmp_path):
 
     with (
         patch.object(adapter, "_dispatch_worker", return_value=worker_result),
-        patch("ase.io.write"),
-        patch("ase.io.read"),
         patch("os.remove") as mock_remove,
     ):
         adapter.run_on_structure(
