@@ -779,7 +779,9 @@ class BaseCalculator:
         """Base framework packages installed into the micro-env (Layer 2).
 
         Pure replacement hook: override in subclasses to return the list of
-        packages that form the foundation for model-specific installs.
+        packages that form the foundation for model-specific installs. An
+        optional ``"cuda==<tag_or_url>"`` specifier (e.g. ``"cuda==cu130"``)
+        selects the PyTorch CUDA wheel index on Linux (default ``"cu126"``).
 
         Examples:
 

@@ -192,7 +192,7 @@
             "damping": "BJ"
         }
     },
-"Osaka": {
+    "Osaka": {
         "setup": [
             "pip install 'mace-torch~=0.3.0'",
             "curl -L 'https://github.com/qiqb-osaka/{model}/releases/download/v0.0.1/{model}-{size}.model' -o {SFY_PATH}/{model}-{size}.model"
@@ -239,12 +239,12 @@
     },
     "UPET": {
         "setup": [
-            "pip install 'upet~=0.2.0'"
+            "pip install 'upet~=0.3.0'"
         ],
         "calculator": [
             "import os; os.environ['HF_HOME'] = '{SFY_PATH}'",
             "from upet.calculator import UPETCalculator",
-            "calc = UPETCalculator(model='{model}', device='{device}')"
+            "calc = UPETCalculator(model='{model}', version='{version}', device='{device}')"
         ],
         "device": [
             "cpu",
@@ -256,7 +256,8 @@
             "linux"
         ],
         "custom": {
-            "model": "pet-oam-xl"
+            "model": "pet-oam-xl",
+            "version": "1.0.0"
         }
     },
     "TensorNet": {

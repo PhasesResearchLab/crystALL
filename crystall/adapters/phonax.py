@@ -481,7 +481,7 @@ class PhonaxAdapter(BaseCalculator):
                     continue
                 try:
                     plotter = PhononBSPlotter(obj)
-                    plotter.save_plot(out_path, img_format="pdf")
+                    plotter.save_plot(out_path)
                 except Exception as exc:
                     warnings.warn(
                         f"[PhonaxAdapter] Could not write {code} for {stem}: {exc}"

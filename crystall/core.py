@@ -1628,7 +1628,7 @@ class CrystALLSearch:
                 "label": [
                     c["name"].split("-")[-2]
                     + "-"
-                    + c["name"].split("-")[-1].replace(".POSCAR", "")
+                    + os.path.splitext(c["name"].split("-")[-1])[0]
                     for c in self.prototypes
                 ],
                 "objective": [c[objective] for c in self.prototypes],
@@ -1792,7 +1792,7 @@ class CrystALLSearch:
                 "x": np.transpose(self.embeddedks2022)[0],
                 "y": np.transpose(self.embeddedks2022)[1],
                 "cluster": [c["cluster"] for c in self.prototypes],
-                "name": [c["name"].replace(".POSCAR", "") for c in self.prototypes],
+                "name": [os.path.splitext(c["name"])[0] for c in self.prototypes],
                 "objective": [c[objective] for c in self.prototypes],
                 "index": [c["index"] for c in self.prototypes],
             }
@@ -2003,7 +2003,7 @@ class CrystALLSearch:
                 "y": np.transpose(self.embeddedks2022_3d)[1],
                 "z": np.transpose(self.embeddedks2022_3d)[2],
                 "cluster": [c["cluster"] for c in self.prototypes],
-                "name": [c["name"].replace(".POSCAR", "") for c in self.prototypes],
+                "name": [os.path.splitext(c["name"])[0] for c in self.prototypes],
                 "objective": [c[objective] for c in self.prototypes],
                 "index": [c["index"] for c in self.prototypes],
             }

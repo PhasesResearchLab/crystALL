@@ -11,7 +11,7 @@ from crystall.adapters.phonax import PhonaxAdapter
 
 
 from crystall.calculators import ObjectiveRegistry
-from tests.test_core import make_dummy_structure
+from crystall.tests.test_core import make_dummy_structure
 
 
 def _sample_structure() -> Structure:

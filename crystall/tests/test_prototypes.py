@@ -30,7 +30,7 @@ from crystall.utils.fields import (
 from pymatgen.core import Composition, Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 from ruamel.yaml import YAML
-from tests.test_core import (
+from crystall.tests.test_core import (
     LOCAL_TEST_POSCAR_DIR,
     MPDD_COLLECTION_NAME,
     MPDD_HINT_FIELDS,

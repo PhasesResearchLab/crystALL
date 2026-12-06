@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 from pymatgen.core import Structure
 
 from crystall.calculators import MatGLAdapter, ObjectiveRegistry
-from tests.test_core import make_dummy_structure
+from crystall.tests.test_core import make_dummy_structure
 
 STRUCTURE_MARKER_KEY = "__crystall_pymatgen_structure__"
 

@@ -13,6 +13,7 @@ a unified worker script inside that environment.
 
 from __future__ import annotations
 
+from pathlib import Path
 import platform
 from typing import Any, Dict, List, Literal, Sequence
 import os
@@ -300,9 +301,10 @@ class MatGLAdapter(BaseCalculator):
                 return
             if not isinstance(obj, Structure):
                 continue
-            out_path = os.path.join(out_dir, f"{stem}_{code}.mcif")
+            fmt = "mcif" if code == "MATGL_STRUCT_MAGMOMS_CHGNET" else "cif"
+            out_path = Path(out_dir) / f"{stem}_{code}.{fmt}"
             try:
-                obj.to(fmt="mcif", filename=out_path)
+                out_path.write_text(obj.to(fmt=fmt), encoding="utf-8")
             except Exception as exc:
                 warnings.warn(
                     f"[MatGLAdapter] Could not write {code} for {stem}: {exc}"

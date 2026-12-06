@@ -13,7 +13,7 @@ Prerequisites:
 
 Execution:
 1. Activate your environment (e.g., `conda activate crystall`)
-2. Run from the project root: `pytest tests/test_core.py -v`
+2. Run from the project root: `pytest crystall/tests/test_core.py -v`
 """
 
 import os
@@ -28,9 +28,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import crystall
-import unittest
-import warnings
-from typing import TYPE_CHECKING
 
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -74,8 +71,8 @@ MPDD_HINT_FIELDS = [
     "material.volNormStructID",
     "material.sortedFractionsDict",
 ]
-MPDD_FIXTURE_JSON = "tests/testFiles/MPDD_A4B11or13or17.json"
-LOCAL_TEST_POSCAR_DIR = "tests/testFiles/localTest"
+MPDD_FIXTURE_JSON = "crystall/tests/testFiles/MPDD_A4B11or13or17.json"
+LOCAL_TEST_POSCAR_DIR = "crystall/tests/testFiles/localTest"
 
 IN_GITHUB_ACTIONS = (
     os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("MODELS_FETCHED") != "true"
