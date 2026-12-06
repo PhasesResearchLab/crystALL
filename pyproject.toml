@@ -58,6 +58,7 @@ dependencies = [
     "scikit-learn",
     "uv",
     "duecredit",
+    "citeproc-py>=0.10.3",
     "optimade[http_client]>=1.0",
     "pandas",
     "plotly",
