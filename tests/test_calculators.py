@@ -116,6 +116,25 @@ class TestBaseCalculator(unittest.TestCase):
             with self.assertRaises(NotImplementedError):
                 dummy.run_on_directory(tempdir)
 
+    def test_run_on_directory_skips_non_structure_files(self) -> None:
+        """BaseCalculator.run_on_directory filters out metadata files like query.yaml."""
+
+        class _DummyFilterCalc(BaseCalculator):
+            name = "dummy-filter"
+            objectives = ObjectiveRegistry([])
+
+        calc = _DummyFilterCalc()
+        with tempfile.TemporaryDirectory() as tempdir:
+            struct_dir = os.path.join(tempdir, "structs")
+            os.mkdir(struct_dir)
+            for fname in ("POSCAR", "Fe2O3.vasp", "query.yaml", "notes.txt"):
+                with open(os.path.join(struct_dir, fname), "w") as f:
+                    f.write("dummy")
+            with patch.object(calc, "_dispatch_worker", return_value=[]) as mock_dw:
+                calc.run_on_directory(struct_dir)
+            dispatched = [os.path.basename(p) for p in mock_dw.call_args[0][0]]
+            self.assertEqual(dispatched, ["Fe2O3.vasp", "POSCAR"])
+
     def test_vector_to_scalar(self) -> None:
         """BaseCalculator.vector_to_scalar should handle all supported aggregation modes."""
 

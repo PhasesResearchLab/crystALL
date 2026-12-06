@@ -2,16 +2,15 @@
 import sys
 import os
 import io
+import re
 import csv
 import json
 import time
-import hashlib
+import importlib.util
 from contextlib import redirect_stdout
-from ruamel.yaml import YAML
 import numpy as np
 import pandas as pd
 import plotly.graph_objs as go
-import threading
 import warnings
 
 # Common tool libraries
@@ -35,1215 +34,63 @@ from sklearn.cluster import KMeans, DBSCAN
 from pymatgen.core import Composition
 from pymatgen.analysis.phase_diagram import PDEntry, PhaseDiagram
 
-# crystALL internal
-from crystall.utils.fields import _suggest_field_typos, _warn_unrecognized_fields
+# Internal modules
+from crystall.calculators import ObjectiveRegistry, load_adapters
+from crystall.prototypes import (
+    _STRUCTURE_EXTENSIONS,
+    _STRUCTURE_FORMATS,
+    _aggregate_pipeline,
+    _normalize_other_targets,
+    _query_tag,
+    _write_query_yaml,
+    run_local,
+    run_MPDD,
+    run_MPDD_devs,
+    run_optimade,
+)
 
-# Disable undesired warnings from torch and pymatgen
+# ── Warning suppression ───────────────────────────────────────────────────────
 warnings.filterwarnings(
     "ignore", message="(?:.|\n)*datapipes.*dataloader2.*deprecated(?:.|\n)*"
 )
 warnings.filterwarnings("ignore", message="(?:.|\n)*electronegativity(?:.|\n)*")
 
-# Top-Level Functions *************************************************************************
+
+# ── Default descriptor for pySIPFENN ──────────────────────────────────────────
+_DEFAULT_PYSIPFENN_DESCRIPTOR = "KS2022"
 
 
-def load_adapters() -> Dict[str, Any]:
-    """Discover and load calculator adapters.
-
-    Primary mechanism: Python entry points under group 'crystall.calculators'.
-    Fallback (useful in editable/unchecked-out source trees): dynamically scan
-    local 'crystall.calculators' modules for classes exposing the minimal
-    adapter interface: attributes 'name', 'objectives', and method 'run_on_directory'.
-    Returns a mapping of adapter-name -> adapter class. Failures are warned and skipped.
-    """
-    adapters: Dict[str, Any] = {}
-    # 1) Entry points (preferred when package is installed)
-    try:
-        eps = entry_points(group="crystall.calculators")
-        for ep in eps:
-            try:
-                adapters[ep.name] = ep.load()
-            except Exception as e:
-                warnings.warn(f"Skipping calculator '{ep.name}' due to load error: {e}")
-    except Exception as e:
-        warnings.warn(f"Failed to read entry points for calculators: {e}")
-
-    if adapters:
-        return adapters
-
-    # 2) Fallback: scan local package modules
-    try:
-        import pkgutil
-        import importlib
-        import inspect
-
-        pkg = importlib.import_module("crystall.calculators")
-        for _, modname, ispkg in pkgutil.iter_modules(pkg.__path__):
-            if ispkg:
-                continue
-            try:
-                mod = importlib.import_module(f"crystall.calculators.{modname}")
-            except Exception as e:
-                warnings.warn(
-                    f"Could not import local calculator module '{modname}': {e}"
-                )
-                continue
-            for _, obj in inspect.getmembers(mod, inspect.isclass):
-                if getattr(obj, "__module__", "") != mod.__name__:
-                    continue
-                # Minimal adapter contract
-                if all(
-                    hasattr(obj, attr)
-                    for attr in ("name", "objectives", "run_on_directory")
-                ):
-                    try:
-                        name = getattr(obj, "name")
-                        if isinstance(name, str) and name and name not in adapters:
-                            adapters[name] = obj
-                    except Exception:
-                        pass
-    except Exception as e:
-        warnings.warn(f"Local adapter discovery failed: {e}")
-
-    return adapters
-
-
-def _query_tag(
-    formula_str: str, source_str: str, other_targets: Optional[Dict[str, Any]]
-) -> str:
-    """Return a deterministic short suffix uniquely identifying the prototype-search
-    problem, or '' when `other_targets` is empty/None.
-
-    When `other_targets` is provided, the digest encodes the target formula (and
-    devs, when present, via `formula_str`), the source database + collections
-    (via `source_str`), and the filter dict — so the tag distinguishes runs that
-    differ in any of these. When `other_targets` is empty, no tag is appended:
-    such runs are already unambiguously named by `formula_str` and `source_str`.
-    """
-    if not other_targets:
-        return ""
-    payload = json.dumps(
-        {
-            "formula": formula_str,
-            "source": source_str,
-            "other_targets": other_targets,
-        },
-        sort_keys=True,
-        default=str,
-    )
-    digest = hashlib.md5(payload.encode()).hexdigest()[:8]
-    return f"-q{digest}"
-
-
-def _normalize_other_targets(
-    target_formula: Union[str, Composition],
-    other_targets: Optional[Dict[str, Any]],
-    query_mode: Literal[
-        "exact-composition", "composition-range", "anonymized-formula", "fraction-range"
-    ],
-) -> Dict[str, Any]:
-    """Drop entries from `other_targets` whose values are implied by `target_formula`
-    given the `query_mode` (which describes what the implicit MPDD query matches).
-
-    - 'exact-composition' — matches reducedFormula. Implies nComponents, elements,
-      system, formula, reducedFormula, anonymizedFormula.
-    - 'composition-range' — matches compositionDictionary ± devs. Elements pinned,
-      counts vary. Implies nComponents, elements, system.
-    - 'anonymized-formula' — matches anonymizedFormula. Implies nComponents,
-      anonymizedFormula.
-    - 'fraction-range' — matches sortedFractionsDict ± devs. Only nComponents.
-
-    Values that don't match — typos, contradictions, Mongo operator forms — pass
-    through unchanged; Mongo handles them.
-    """
-    if not other_targets:
-        return {}
-
-    composition = (
-        target_formula
-        if isinstance(target_formula, Composition)
-        else Composition(target_formula)
-    )
-    target_elements = sorted(e.symbol for e in composition.elements)
-
-    redundant_keys = {"material.nComponents"}
-    if query_mode == "exact-composition":
-        redundant_keys |= {
-            "material.elements",
-            "material.system",
-            "material.formula",
-            "material.reducedFormula",
-            "material.anonymizedFormula",
-        }
-    elif query_mode == "composition-range":
-        redundant_keys |= {"material.elements", "material.system"}
-    elif query_mode == "anonymized-formula":
-        redundant_keys |= {"material.anonymizedFormula"}
-
-    def is_redundant(key: str, value: Any) -> bool:
-        if key not in redundant_keys:
-            return False
-        if key == "material.nComponents":
-            return value == len(target_elements)
-        if key == "material.elements":
-            return isinstance(value, list) and sorted(value) == target_elements
-        if key == "material.system":
-            return value == composition.chemical_system
-        if key == "material.anonymizedFormula":
-            return value == composition.anonymized_formula
-        if key == "material.reducedFormula":
-            return value == composition.reduced_formula
-        if key == "material.formula":
-            try:
-                return Composition(value) == composition
-            except (ValueError, TypeError):
-                return False
-        return False
-
-    return {k: v for k, v in other_targets.items() if not is_redundant(k, v)}
-
-
-_STRUCTURE_FORMATS: dict[str, list[str]] = {
-    # key   = structure file format
-    # value = [*accepted_extensions]; value[0] is the extension crystALL uses when writing.
-    # Every format must be supported by both pymatgen (Structure.from_file) and
-    # ASE (ase.io.read).
-    "poscar": ["vasp", "poscar", "contcar"],
-    "cif": ["cif", "mcif"],
-    "xyz": ["xyz"],
-    "json": ["json"],
-    "xsf": ["xsf"],
-    "cssr": ["cssr"],
-    "res": ["res"],
-    "pwmat": ["pwmat"],
-}
-
-_STRUCTURE_EXTENSIONS = frozenset(
-    f".{ext}" for exts in _STRUCTURE_FORMATS.values() for ext in exts
-)
-"""Filename extensions accepted as crystal-structure inputs, derived from
-`_STRUCTURE_FORMATS`. Used to whitelist files when iterating a prototype
-directory, so metadata and other non-structure files are skipped automatically.
-"""
-
-
-def _write_query_yaml(out_dir: str, **fields: Any) -> None:
-    """Write a `query.yaml` metadata file inside `out_dir` recording the run's parameters.
-
-    Lets a human (or future code) recover the exact inputs that produced a folder,
-    even when the directory name only encodes them via a short hash.
-    """
-    path = os.path.join(out_dir, "query.yaml")
-    with open(path, "w") as f:
-        YAML(typ="safe", pure=True).dump(dict(sorted(fields.items())), f)
-
-
-def _aggregate_pipeline(
-    collection,
-    pipeline: List[Dict[str, Any]],
-    hint: Optional[Dict[str, int]] = None,
-    msgs: Optional[Union[Sequence[str], str]] = None,
-    interval: float = 0.6,
-) -> List[Dict[str, Any]]:
-    """
-    Run a MongoDB aggregate() call while displaying a yaspin spinner whose text
-    cycles through a short list of status messages.
-    """
-
-    if isinstance(msgs, str):
-        msgs = (msgs,)
-    elif msgs is None:
-        msgs = (
-            "rɛplacing elɛments in thɛ prototypes",
-            "replacing ɛlemɛnts in the prototypɛs",
-            "rɛplacing ɛlɛments in the prototypes",
-            "replacing elemɛnts in thɛ prototypɛs",
+# ── Top-Level Functions ───────────────────────────────────────────────────────
+def _pysipfenn_defaults(descriptor: str) -> tuple[str, List[str], str]:
+    spec = importlib.util.find_spec("pysipfenn")
+    if spec is None or not spec.submodule_search_locations:
+        raise FileNotFoundError(
+            "pysipfenn package not found; cannot locate models metadata."
         )
 
-    aggregate_kwargs = {"allowDiskUse": True}
-    if hint is not None:
-        aggregate_kwargs["hint"] = hint
-
-    with yaspin(text=msgs[0]) as sp:
-        stop_evt = threading.Event()
-
-        def cycle() -> None:
-            i = 0
-            while not stop_evt.is_set():
-                sp.text = msgs[i % len(msgs)]
-                i += 1
-                time.sleep(interval)
-
-        t = threading.Thread(target=cycle, daemon=True)
-        t.start()
-        try:
-            result = list(collection.aggregate(pipeline, **aggregate_kwargs))
-        finally:
-            stop_evt.set()
-            t.join(timeout=2)
-
-    return result
-
-
-def run_local(target_formula: Union[str, Composition], prototype_path: str) -> str:
-    """
-    Run prototype identification and elemental substitution for permutations within the anonymous formula.
-
-    Args:
-        target_formula: The target formula as a string or pymatgen Composition object.
-        prototype_path: Path to the directory containing prototype files.
-
-    Returns:
-        Path to the directory containing the generated prototypes.
-
-    Raises:
-        ValueError: If the target formula is not a string or pymatgen Composition object.
-        AssertionError: If the prototype path is not a valid directory.
-    """
-
-    assert os.path.isdir(prototype_path), "Prototype path must be a valid directory"
-
-    print(f"\nSearching for structure prototypes for: {target_formula}")
-    print("Structure prototype dataset: " + prototype_path)
-
-    if isinstance(target_formula, str):
-        # Formula to pymatgen Composition
-        composition = Composition(target_formula)
-    elif isinstance(target_formula, Composition):
-        composition = target_formula
-    else:
-        raise ValueError(
-            "Target formula must be a string or a pymatgen Composition object"
-        )
-    assert os.path.isdir(prototype_path), "Prototype path must be a valid directory"
-
-    aFormula = composition.anonymized_formula
-    nElements = composition.to_data_dict["nelements"]
-
-    # Initial prototype dataset scan – collect matching structures in memory only
-    fileList = natsorted(os.listdir(prototype_path))
-    total = len(fileList)
-
-    allS = 0  # total files inspected
-    nEl = 0  # structures with correct number of elements
-    aF = 0  # structures matching anonymized formula
-    # Keep both the original filename (base_name) and the Structure to avoid name collisions later
-    prototypeList: List[Tuple[str, Structure]] = []
-
-    for file in fileList:
-        allS += 1
-        if os.path.splitext(file)[1] != ".POSCAR":
-            continue
-
-        s = Structure.from_file(os.path.join(prototype_path, file))
-        if s.n_elems == nElements:
-            nEl += 1
-            if Composition(s.formula).anonymized_formula == aFormula:
-                base_name = os.path.splitext(os.path.basename(file))[0]
-                prototypeList.append((base_name, s))
-                aF += 1
-                if aF % 100 == 0:
-                    print(str(aF) + " prototype structures identified.")
-
-        if total and allS % 5000 == 0:
-            print(str(round(allS / total * 100, 1)) + "% database scan completed.")
-
-    print("\nTotal structures detected: " + str(allS))
-    print(str(nElements) + "-element structures: " + str(nEl))
-    if total:
-        print(
-            str(nElements)
-            + "-element structures fraction: "
-            + str(round(nEl / total * 100))
-            + "%\n"
-        )
-    else:
-        print(str(nElements) + "-element structures fraction: 0%\n")
-    print(aFormula + " Fraction from " + str(nElements) + "-element: " + str(aF))
-    if nEl:
-        print(
-            aFormula
-            + " Fraction from "
-            + str(nElements)
-            + "-element: "
-            + str(round(aF / nEl * 100))
-            + "%\n"
-        )
-    else:
-        print(aFormula + " Fraction from " + str(nElements) + "-element: 0%\n")
-
-    # Substitution elements combination.
-    sEL = sorted_elements_list(composition)
-    sELtarget = [item for sublist in sEL for item in sublist]
-
-    # Verify need for permutations
-    permN = 1
-    for multiples in sEL:
-        permN = permN * math.factorial(multiples.__len__())
-
-    if permN > 1:
-        print(
-            "Target composition has degenerate anonymous formula thus requires permutations."
-        )
-        print(
-            f"Up to {Fore.BLUE}{Style.BRIGHT}{str(permN)}{Style.RESET_ALL} per structure.\n"
-        )
-    else:
-        print("Target composition indicates discrete element substitution.\n")
-
-    # Standardized output directory naming: <formula>-local-prototypes
-    formula_str = str(target_formula).replace(" ", "")
-    out_dir = f"{formula_str}-local-prototypes"
-    # Ensure we are not writing back into the prototype source directory
-    assert os.path.abspath(out_dir) != os.path.abspath(prototype_path), (
-        "Output directory must differ from prototype_path"
-    )
-
-    print(
-        f"Final Prototype Directory: {Fore.LIGHTBLACK_EX}{Style.BRIGHT}{out_dir}{Style.RESET_ALL}"
-    )
-    try:
-        os.mkdir(out_dir)
-        print(f"{Fore.GREEN}Final directory created.{Style.RESET_ALL}")
-    except FileExistsError:
-        print(
-            f"{Fore.RED}Final directory already exist: Prototypes will be overwritten/updated.{Style.RESET_ALL}\n"
-        )
-
-    # Substitute over all candidates over all of their permutations
-    allS = 0
-    for base_name, s in prototypeList:
-        permuts = element_permutations(sorted_elements_list(Composition(s.formula)))
-        spGroupA = SpacegroupAnalyzer(s)
-        # Preserve original base_name to avoid overwriting files from different prototypes
-        newNameRoot = "local-" + str(spGroupA.get_crystal_system()) + "-" + base_name
-
-        p = 0
-        for permut in permuts:
-            d = {}
-            p = p + 1
-            st = s.copy()
-            for e in range(permut.__len__()):
-                d.update({Element(permut[e]): Element(sELtarget[e])})
-            st.replace_species(d)
-            if permuts.__len__() > 1:
-                newName = newNameRoot + "-p" + str(p) + ".POSCAR"
-            else:
-                newName = newNameRoot + ".POSCAR"
-            sP = Poscar(st)
-            sP.write_file(out_dir + "/" + re.sub(r"[?:*|><\\/]", "-", newName))
-        allS = allS + p
-        if allS % 100 == 0:
-            print(str(allS) + " substitutions complete.")
-    print(
-        f"\nGenerated {Fore.GREEN}{Style.BRIGHT}{str(allS)}{Style.RESET_ALL} {target_formula} prototypes."
-    )
-    return out_dir
-
-
-def run_MPDD(
-    target_formula: Union[str, Composition],
-    MPDD: Database,
-    collections: List[str],
-    target_prototypes: Literal["native", "non-native"],
-    filter_prototypes: Literal["material.structID", "material.volNormStructID"],
-    limit: int,
-    other_targets: Optional[Dict[str, Any]] = None,
-) -> str:
-    """
-    Run prototype identification and elemental substitution for permutations within the anonymous formula using the MPDD database.
-
-    Args:
-        target_formula: The target formula as a string or pymatgen Composition object.
-        MPDD: A pymongo Database object corresponding to the MPDD database.
-        collections: List of collection names to search in.
-        target_prototypes: Specifies whether to use 'native' or 'non-native' compositions.
-        filter_prototypes: Specifies the prototype filter to use.
-        other_targets: Optional dictionary of additional target parameters E.g., {'field': 'value'}. This specifies the "$match" stage of the aggregation pipeline and can be used to further filter the MPDD entries. The field should be a valid field in the MPDD documents, and the value can be a specific value or a query operator (e.g., {'$gte': value}).
-        limit: The maximum number of prototypes to generate.
-
-    Returns:
-        Path to the directory containing the generated prototypes.
-
-    Raises:
-        ValueError: If the target formula is not a string or pymatgen Composition object.
-        AssertionError: If no collections are specified or if MPDD is not a pymongo Database object.
-    """
-
-    assert len(collections) > 0, "At least one collection must be specified"
-    assert isinstance(MPDD, Database), "MPDD must be a pymongo Database object"
-
-    print(
-        f"\nSearching for structure prototypes for: {Fore.YELLOW}{Style.BRIGHT}{target_formula}{Style.RESET_ALL}"
-    )
-    print(
-        f"Using MPDD Database with collections: {Fore.MAGENTA}{Style.BRIGHT}{', '.join(collections)}{Style.RESET_ALL}"
-    )
-
-    if isinstance(target_formula, str):
-        # Formula to pymatgen Composition
-        composition = Composition(target_formula)
-    elif isinstance(target_formula, Composition):
-        composition = target_formula
-    else:
-        raise ValueError(
-            "Target formula must be a string or a pymatgen Composition object"
-        )
-    assert len(collections) > 0, "At least one collection must be specified"
-    assert isinstance(MPDD, Database), (
-        "MPDD must be a pymongo Database object corresponding to the MPDD database or another database following (at least partially) the same schema"
-    )
-
-    aFormula = composition.anonymized_formula
-    rFormula = composition.reduced_formula
-
-    formula_str = str(target_formula).replace(" ", "")
-    source_str = f"MPDD({'-'.join(collections)})"
-
-    other_targets = other_targets or {}
-    assert isinstance(other_targets, dict), "other_targets must be a dict"
-    other_targets = _normalize_other_targets(
-        composition,
-        other_targets,
-        "exact-composition" if target_prototypes == "native" else "anonymized-formula",
-    )
-    _suggest_field_typos(other_targets)
-
-    if target_prototypes == "native":
-        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes(native)"
-
-        try:
-            os.mkdir(out_dir)
-            print("Directory created for MPDD prototypes: " + out_dir)
-        except FileExistsError:
-            print(
-                "Directory for MPDD prototypes already exist.\nPrototypes will be overwritten/updated.\n"
-            )
-
-        if other_targets:
-            _write_query_yaml(
-                out_dir,
-                target_formula=formula_str,
-                target_prototypes="native",
-                filter_prototypes=filter_prototypes,
-                collections=collections,
-                limit=limit,
-                other_targets=other_targets,
-            )
-
-        for col in collections:
-            print("Looking through: " + col)
-
-            pipeline = [
-                {"$match": {"material.reducedFormula": rFormula, **other_targets}},
-                {
-                    "$group": {
-                        "_id": "$" + filter_prototypes,
-                        "document": {"$first": "$$ROOT"},
-                    }
-                },
-                {"$sort": {"document.properties.EF_SIPFENN_NN30": 1}},
-                {
-                    "$facet": {
-                        "data": [{"$limit": limit}],
-                        "meta": [{"$count": "total"}],
-                    }
-                },
-            ]
-
-            facet_out = _aggregate_pipeline(
-                MPDD[col], pipeline, msgs=("matching native candidates",)
-            )
-
-            facet = facet_out[0] if facet_out else {"data": [], "meta": []}
-            aggregated_data = facet.get("data", [])
-            total_groups = (
-                facet.get("meta", [{}])[0].get("total", 0) if facet.get("meta") else 0
-            )
-            print(
-                f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
-                f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
-            )
-            if total_groups == 0:
-                _warn_unrecognized_fields(other_targets)
-
-            for entry in aggregated_data:
-                e = entry["document"]
-
-                s = Structure.from_dict(json.loads(e["material"]["mgJSON"]))
-                spGroupA = SpacegroupAnalyzer(s)
-
-                name = (
-                    e["material"]["formula"].replace(" ", "")
-                    + "-"
-                    + str(spGroupA.get_crystal_system())
-                )
-
-                if "parentDatabaseID" in e["metadata"]:
-                    name = name + "-" + e["metadata"]["parentDatabaseID"]
-
-                else:
-                    name = (
-                        name
-                        + "-from-"
-                        + e["metadata"]["name"]
-                        + "-at-"
-                        + e["metadata"]["affiliation"]
-                    )
-
-                p = Poscar(s)
-                p.write_file(
-                    out_dir + "/" + re.sub(r"[?:*|><\\/]", "-", name) + ".POSCAR"
-                )
-        print("Done.\n")
-
-        return out_dir
-
-    elif target_prototypes == "non-native":
-        print("\nDetecting Matching Input Structures:")
-        foundTotal = 0
-        for col in collections:
-            foundN = MPDD[col].count_documents({"material.anonymizedFormula": aFormula})
-            foundTotal += foundN
-            print(
-                f"Found {Fore.GREEN}{Style.BRIGHT}{str(foundN)}{Style.RESET_ALL} in {Fore.MAGENTA}{Style.BRIGHT}{col}{Style.RESET_ALL}"
-            )
-
-        print(
-            f"\nTotal of {Fore.GREEN}{Style.BRIGHT}{str(foundTotal)}{Style.RESET_ALL} structures available.\n"
-        )
-
-        # Substitution elements combination.
-        sEL = sorted_elements_list(composition)
-        sELtarget = [item for sublist in sEL for item in sublist]
-
-        # Verify need for permutations
-        permN = 1
-        for multiples in sEL:
-            permN = permN * math.factorial(multiples.__len__())
-
-        if permN > 1:
-            print(
-                "Target composition has degenerate anonymous formula thus requires permutations."
-            )
-            print(
-                f"Up to {Fore.BLUE}{Style.BRIGHT}{str(permN)}{Style.RESET_ALL} per structure.\n"
-            )
-        else:
-            print("Target composition indicates discrete element substitution.\n")
-
-        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes"
-        print(
-            f"Final Prototype Directory: {Fore.LIGHTBLACK_EX}{Style.BRIGHT}{out_dir}{Style.RESET_ALL}"
-        )
-
-        try:
-            os.mkdir(out_dir)
-            print(f"{Fore.GREEN}Final directory created.{Style.RESET_ALL}")
-        except FileExistsError:
-            print(
-                f"{Fore.RED}Final directory already exist: Prototypes will be overwritten/updated.{Style.RESET_ALL}\n"
-            )
-
-        if other_targets:
-            _write_query_yaml(
-                out_dir,
-                target_formula=formula_str,
-                target_prototypes="non-native",
-                filter_prototypes=filter_prototypes,
-                collections=collections,
-                limit=limit,
-                other_targets=other_targets,
-            )
-
-        # Substitute over all prototypes over all of their permutations
-        allS = 0
-        for col in collections:
-            print(
-                f"Looking through: {Fore.MAGENTA}{Style.BRIGHT}{col}{Style.RESET_ALL}"
-            )
-
-            pipeline = [
-                {"$match": {"material.anonymizedFormula": aFormula, **other_targets}},
-                {
-                    "$group": {
-                        "_id": "$" + filter_prototypes,
-                        "document": {"$first": "$$ROOT"},
-                    }
-                },
-                {"$sort": {"document.properties.EF_SIPFENN_NN30": 1}},
-                {
-                    "$facet": {
-                        "data": [{"$limit": limit}],
-                        "meta": [{"$count": "total"}],
-                    }
-                },
-            ]
-
-            facet_out = _aggregate_pipeline(
-                MPDD[col],
-                pipeline,
-                hint={"material.anonymizedFormula": 1},
-            )
-
-            facet = facet_out[0] if facet_out else {"data": [], "meta": []}
-            aggregated_data = facet.get("data", [])
-            total_groups = (
-                facet.get("meta", [{}])[0].get("total", 0) if facet.get("meta") else 0
-            )
-
-            print(
-                f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
-                f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
-            )
-            if total_groups == 0:
-                _warn_unrecognized_fields(other_targets)
-
-            for entry in aggregated_data:
-                prototype = entry["document"]
-
-                s = Structure.from_dict(json.loads(prototype["material"]["mgJSON"]))
-
-                permuts = element_permutations(
-                    sorted_elements_list(Composition(s.formula))
-                )
-
-                assert permuts, (
-                    "No allowed substitutions found for the given composition. This indicates incorrect prototype identification or target stoichiometry."
-                )
-
-                spGroupA = SpacegroupAnalyzer(s)
-
-                nameRoot = (
-                    prototype["material"]["reducedFormula"]
-                    + "-"
-                    + str(spGroupA.get_crystal_system())
-                )
-
-                if "parentDatabaseID" in prototype["metadata"]:
-                    nameRoot = (
-                        nameRoot
-                        + "-"
-                        + prototype["metadata"]["parentDatabaseID"]
-                        .replace("/", "-")
-                        .replace(":", "-")
-                        .replace("-", "")
-                    )
-
-                p = 0
-                for permut in permuts:
-                    d = {}
-                    p += 1
-                    st = s.copy()
-                    for e in range(permut.__len__()):
-                        d.update({Element(permut[e]): Element(sELtarget[e])})
-                    st.replace_species(d)
-                    if permuts.__len__() > 1:
-                        name = nameRoot + "-p" + str(p) + ".POSCAR"
-                    else:
-                        name = nameRoot + ".POSCAR"
-                    sP = Poscar(st)
-                    sP.write_file(out_dir + "/" + re.sub(r"[?:*|><\\/]", "-", name))
-                allS = allS + p
-                if allS % 1000 == 0:
-                    print(str(allS) + " substitutions complete.")
-
-        print(
-            f"Total number of unique prototypes: {Fore.GREEN}{Style.BRIGHT}{len(aggregated_data)}{Style.RESET_ALL} * {Fore.BLUE}{Style.BRIGHT}{permN}{Style.RESET_ALL} permutations each\n"
-            f"\nGenerated {Fore.GREEN}{Style.BRIGHT}{str(allS)}{Style.RESET_ALL} {target_formula} prototypes."
-        )
-
-        return out_dir
-
-
-def run_MPDD_devs(
-    target_formula: Union[str, Composition],
-    devs: Dict[str, int],
-    MPDD: Database,
-    collections: List[str],
-    target_prototypes: Literal["native", "non-native"],
-    filter_prototypes: Literal["material.structID", "material.volNormStructID"],
-    limit: int,
-    other_targets: Optional[Dict[str, Any]] = None,
-) -> str:
-    """
-    Run prototype identification and elemental substitution for permutations within the anonymous composition fractions.
-
-    Args:
-        target_formula: The target formula as a string or pymatgen Composition object.
-        devs: Dictionary with element symbols as keys and their allowed deviations as values.
-        MPDD: A pymongo Database object corresponding to the MPDD database.
-        collections: List of collection names to search in.
-        target_prototypes: Specifies whether to use 'native' or 'non-native' compositions.
-        filter_prototypes: Specifies the prototype filter to use.
-        limit: The maximum number of prototypes to generate.
-        other_targets: Optional dictionary of additional target parameters E.g., {'field': 'value'}. Merged into the "$match" stage of the aggregation pipeline to further filter MPDD entries. Values can be specific values or query operators (e.g., {'$gte': value}). Cannot override the composition/fraction keys produced from target_formula and devs.
-
-    Returns:
-        Path to the directory containing the generated prototypes.
-    """
-
-    assert len(collections) > 0, "At least one collection must be specified"
-    assert isinstance(MPDD, Database), "MPDD must be a pymongo Database object"
-
-    if isinstance(target_formula, str):
-        # Formula to pymatgen Composition
-        composition = Composition(target_formula)
-    elif isinstance(target_formula, Composition):
-        composition = target_formula
-    else:
-        raise ValueError(
-            "Target formula must be a string or a pymatgen Composition object"
-        )
-
-    # Target formula and standardized directory naming components
-    rangesStr = f"({','.join(str(r) for r in devs.values())})"
-    formula_str = f"{str(target_formula).replace(' ', '')}±{rangesStr}"
-    source_str = f"MPDD({'-'.join(collections)})"
-
-    target_composition_dict = {
-        el: round(amt / composition.num_atoms * 1000, 0)
-        for el, amt in composition.as_dict().items()
-    }
-
-    other_targets = other_targets or {}
-    assert isinstance(other_targets, dict), "other_targets must be a dict"
-    other_targets = _normalize_other_targets(
-        composition,
-        other_targets,
-        "composition-range" if target_prototypes == "native" else "fraction-range",
-    )
-    _suggest_field_typos(other_targets)
-
-    print("\nSearching for structure prototypes for: " + formula_str)
-    print("Using MPDD Database with collections: " + ", ".join(collections))
-
-    if target_prototypes == "native":
-        # ************************* Try to find materials already in the MPDD database **********************************
-
-        # Query for matching MPDD entries
-        nativeQuery = comp2comp_q(target_composition_dict, devs)
-        if nativeQuery.keys() & other_targets.keys():
-            raise ValueError(
-                f"other_targets cannot contain keys produced by the composition query: {sorted(nativeQuery.keys() & other_targets.keys())}"
-            )
-
-        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes(native)"
-
-        try:
-            os.mkdir(out_dir)
-            print("Directory created for MPDD prototypes: " + out_dir)
-        except FileExistsError:
-            print(
-                "Directory for MPDD prototypes already exist: Prototypes will be overwritten/updated.\n"
-            )
-
-        if other_targets:
-            _write_query_yaml(
-                out_dir,
-                target_formula=formula_str,
-                target_prototypes="native",
-                filter_prototypes=filter_prototypes,
-                collections=collections,
-                limit=limit,
-                devs=devs,
-                other_targets=other_targets,
-            )
-
-        targetPresent = 0
-        for col in collections:
-            print("Looking through: " + col)
-
-            pipeline = [
-                {"$match": {**nativeQuery, **other_targets}},
-                {
-                    "$group": {
-                        "_id": "$" + filter_prototypes,
-                        "document": {"$first": "$$ROOT"},
-                    }
-                },
-                {"$sort": {"document.properties.EF_SIPFENN_NN30": 1}},
-                {
-                    "$facet": {
-                        "data": [{"$limit": limit}],
-                        "meta": [{"$count": "total"}],
-                    }
-                },
-            ]
-
-            facet_out = _aggregate_pipeline(
-                MPDD[col], pipeline, msgs=("matching native candidates",)
-            )
-
-            facet = facet_out[0] if facet_out else {"data": [], "meta": []}
-            aggregated_data = facet.get("data", [])
-            total_groups = (
-                facet.get("meta", [{}])[0].get("total", 0) if facet.get("meta") else 0
-            )
-            print(
-                f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
-                f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
-            )
-            if total_groups == 0:
-                _warn_unrecognized_fields(other_targets)
-
-            for entry in aggregated_data:
-                e = entry["document"]
-
-                s = Structure.from_dict(json.loads(e["material"]["mgJSON"]))
-                spGroupA = SpacegroupAnalyzer(s)
-
-                name = (
-                    e["material"]["formula"].replace(" ", "")
-                    + "-"
-                    + str(spGroupA.get_crystal_system())
-                )
-
-                if "parentDatabaseID" in e["metadata"]:
-                    name = name + "-" + e["metadata"]["parentDatabaseID"]
-
-                else:
-                    name = (
-                        name
-                        + "-from-"
-                        + e["metadata"]["name"]
-                        + "-at-"
-                        + e["metadata"]["affiliation"]
-                    )
-
-                p = Poscar(s)
-                p.write_file(
-                    out_dir + "/" + re.sub(r"[?:*|><\\/]", "-", name) + ".POSCAR"
-                )
-                targetPresent += 1
-
-        print("Done.")
-        print(f"{targetPresent} target materials found in MPDD.\n")
-
-        return out_dir
-
-    elif target_prototypes == "non-native":
-        # ******** Try to find materials from the MPDD database that can be adjusted to the target formula  **************
-
-        # Sorted fractions dictionary query
-        sortedFractionsDictQuery = comp2acomp_q(target_composition_dict, devs)
-        if sortedFractionsDictQuery.keys() & other_targets.keys():
-            raise ValueError(
-                f"other_targets cannot contain keys produced by the fractions query: {sorted(sortedFractionsDictQuery.keys() & other_targets.keys())}"
-            )
-
-        # ************************************** Count prototypes ********************************************************
-
-        print("\nDetecting Matching Input Structures:")
-        foundTotal = 0
-        for col in collections:
-            foundN = MPDD[col].count_documents(sortedFractionsDictQuery)
-            foundTotal += foundN
-            print("Found " + str(foundN) + " in " + col)
-
-        print("\nTotal of " + str(foundTotal) + " structures available.\n")
-
-        # ********************************* Substitution elements combination ********************************************
-
-        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes"
-        print("Final Prototype Directory: " + out_dir)
-
-        try:
-            os.mkdir(out_dir)
-            print("Final directory created.")
-        except FileExistsError:
-            print(
-                "Final directory already exist.\nPrototypes will be overwritten/updated.\n"
-            )
-
-        if other_targets:
-            _write_query_yaml(
-                out_dir,
-                target_formula=formula_str,
-                target_prototypes="non-native",
-                filter_prototypes=filter_prototypes,
-                collections=collections,
-                limit=limit,
-                devs=devs,
-                other_targets=other_targets,
-            )
-
-        # All generated prototypes
-        allS = 0
-        # List of permutation numbers
-        permutNList = []
-
-        # Search all collections using the compound index for the first 8 components
-        for col in collections:
-            print("Looking through: " + col)
-
-            pipeline = [
-                {"$match": {**sortedFractionsDictQuery, **other_targets}},
-                {
-                    "$group": {
-                        "_id": "$" + filter_prototypes,
-                        "document": {"$first": "$$ROOT"},
-                    }
-                },
-                {"$sort": {"document.properties.EF_SIPFENN_NN30": 1}},
-                {
-                    "$facet": {
-                        "data": [{"$limit": limit}],
-                        "meta": [{"$count": "total"}],
-                    }
-                },
-            ]
-
-            facet_out = _aggregate_pipeline(
-                MPDD[col],
-                pipeline,
-                hint={
-                    "material.sortedFractionsDict.c1": 1,
-                    "material.sortedFractionsDict.c2": 1,
-                    "material.sortedFractionsDict.c3": 1,
-                    "material.sortedFractionsDict.c4": 1,
-                    "material.sortedFractionsDict.c5": 1,
-                    "material.sortedFractionsDict.c6": 1,
-                    "material.sortedFractionsDict.c7": 1,
-                    "material.sortedFractionsDict.c8": 1,
-                },
-            )
-
-            facet = facet_out[0] if facet_out else {"data": [], "meta": []}
-            aggregated_data = facet.get("data", [])
-            total_groups = (
-                facet.get("meta", [{}])[0].get("total", 0) if facet.get("meta") else 0
-            )
-            print(
-                f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
-                f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
-            )
-            if total_groups == 0:
-                _warn_unrecognized_fields(other_targets)
-
-            for entry in aggregated_data:
-                prototype = entry["document"]
-
-                s = Structure.from_dict(json.loads(prototype["material"]["mgJSON"]))
-                c = Composition(s.formula)
-
-                cDict = dict(c.fractional_composition.as_dict())
-                for e in cDict:
-                    cDict[e] = int(cDict[e] * 1000)
-
-                elements = [element for element in cDict]
-
-                oAS = ordered_allowed_substitutions(
-                    target_composition_dict, devs, cDict
-                )
-
-                assert oAS, (
-                    "No allowed substitutions found for the given composition. This indicates incorrect prototype identification or target stoichiometry."
-                )
-
-                permutNList += [len(oAS)]
-
-                spGroupA = SpacegroupAnalyzer(s)
-
-                nameRoot = (
-                    prototype["material"]["reducedFormula"]
-                    + "-"
-                    + str(spGroupA.get_crystal_system())
-                )
-
-                if "parentDatabaseID" in prototype["metadata"]:
-                    nameRoot = (
-                        nameRoot
-                        + "-"
-                        + prototype["metadata"]["parentDatabaseID"]
-                        .replace("/", "-")
-                        .replace(":", "-")
-                        .replace("-", "")
-                    )
-
-                # Generate all possible substituted structures based on allowed substitutions
-                # Start with permutation index 1 since oAS contains at least one allowed substitution for each element
-                p = 1
-                for substitutions in oAS:
-                    d = {}
-                    st = s.copy()
-                    for o, r in zip(elements, substitutions):
-                        d.update({Element(o): Element(r)})
-                    st.replace_species(d)
-
-                    if len(oAS) > 1:
-                        name = nameRoot + "-p" + str(p) + ".POSCAR"
-                        p += 1
-                    else:
-                        name = nameRoot + ".POSCAR"
-                    sP = Poscar(st)
-                    sP.write_file(out_dir + "/" + re.sub(r"[?:*|><\\/]", "-", name))
-                allS = allS + p
-                if allS % 50 == 0:
-                    print(str(allS) + " substitutions complete.")
-
-        if allS > 0:
-            print(
-                f"\nGenerated {Fore.GREEN}{Style.BRIGHT}{str(allS)}{Style.RESET_ALL} {formula_str} prototypes."
-            )
-            print(f"Mean number of permutations: {mean(permutNList)}")
-            print(
-                f"Min / Max number of permutations: {min(permutNList)} / {max(permutNList)}"
-            )
-        else:
-            print("No prototypes were generated.")
-
-        return out_dir
-
-
-def sorted_elements_list(comp: Composition) -> List[List[str]]:
-    """
-    Return elements grouped by their occurrence in the formula, starting from the least common.
-
-    Args:
-        comp: A pymatgen Composition object.
-
-    Returns:
-        List of lists of element symbols grouped by their occurrence in the formula.
-    """
-
-    fractions = re.sub(r"[A-z]+", "", comp.formula).split()
-    elements = re.sub(r"[0-9]+", "", comp.formula).split()
-    compl = []
-    for i in range(elements.__len__()):
-        compl.append([elements[i], int(fractions[i])])
-    compl.sort(key=itemgetter(1))
-    sortedEL = [[x for x, _ in g] for _, g in groupby(compl, key=itemgetter(1))]
-    return sortedEL
-
-
-def element_permutations(sEL: List[List[str]]) -> List[List[str]]:
-    """
-    Return all permutations of elements within the groups that conserve the anonymous formula of the compound.
-
-    Args:
-        sEL: List of lists of element symbols grouped by their occurrence in the formula.
-
-    Returns:
-        List of lists of element symbols representing all permutations.
-    """
-
-    generatingList = [[list(i) for i in permutations(lev)] for lev in sEL]
-    outList = [
-        [item for sublist in list(permutation) for item in sublist]
-        for permutation in product(*generatingList)
+    package_root = list(spec.submodule_search_locations)[0]
+    metadata_path = os.path.join(package_root, "modelsSIPFENN", "models.json")
+    if not os.path.isfile(metadata_path):
+        metadata_path = os.path.join(package_root, "models.json")
+    if not os.path.isfile(metadata_path):
+        raise FileNotFoundError("pysipfenn models.json not found in package data.")
+
+    with open(metadata_path, "r", encoding="utf-8") as handle:
+        models = json.load(handle)
+
+    compatible_models = [
+        name
+        for name, meta in models.items()
+        if isinstance(meta, dict) and meta.get("descriptor") == descriptor
     ]
-    return outList
+    if not compatible_models:
+        raise ValueError(f"No pySIPFENN models found for descriptor '{descriptor}'.")
+
+    default_model = compatible_models[0]
+    return package_root, compatible_models, default_model
 
 
-def comp2acomp_q(
-    comp_dict: Dict[str, int], devs: Dict[str, int]
-) -> Dict[str, Union[Dict[str, int], int]]:
-    """
-    Return a MPDD query for anonymous composition space with N components.
-
-    Args:
-        comp_dict: Dictionary with element symbols as keys and their amounts as values.
-        devs: Dictionary with element symbols as keys and their allowed deviations as values.
-
-    Returns:
-        Dictionary representing the MPDD query.
-    """
-
-    eVals = []
-    for e in comp_dict:
-        eVals.append([comp_dict[e], devs[e]])
-    eVals.sort(key=lambda x: x[0], reverse=True)
-    result = dict()
-    for eVal, c in zip(eVals, range(eVals.__len__())):
-        result.update(
-            {
-                f"material.sortedFractionsDict.c{c + 1}": {
-                    "$gte": (eVal[0] - eVal[1]),
-                    "$lte": (eVal[0] + eVal[1]),
-                }
-            }
-        )
-    result.update({f"material.nComponents": len(eVals)})
-    return result
-
-
-def comp2comp_q(
-    comp_dict: Dict[str, int], devs: Dict[str, int]
-) -> Dict[str, Union[Dict[str, int], int]]:
-    """
-    Return a MPDD query for the given composition dictionary with permil fractions.
-
-    Args:
-        comp_dict: Dictionary with element symbols as keys and their amounts as values.
-        devs: Dictionary with element symbols as keys and their allowed deviations as values.
-
-    Returns:
-        Dictionary representing the MPDD query.
-    """
-
-    meanComposition = Composition(
-        " ".join("".join((key, str(val))) for (key, val) in comp_dict.items())
-    )
-    mpddQuery = dict()
-    mpddQuery.update({"material.system": meanComposition.chemical_system})
-    for e in comp_dict:
-        key = "material.compositionDictionary." + e
-        mpddQuery.update(
-            {
-                key: {
-                    "$gte": (comp_dict[e] - devs[e]) / 1000,
-                    "$lte": (comp_dict[e] + devs[e]) / 1000,
-                }
-            }
-        )
-    return mpddQuery
-
-
-def ordered_allowed_substitutions(
-    target_comp_dict: Dict[str, int],
-    devs: Dict[str, int],
-    prototype_comp_dict: Dict[str, int],
-) -> List[Tuple[str, ...]]:
-    """
-    Return all valid ordered element substitution tuples for a prototype structure within allowed compositional deviations.
-
-    Args:
-        target_comp_dict: Dictionary with element symbols as keys and their amounts as values.
-        devs: Dictionary with element symbols as keys and their allowed deviations as values.
-        prototype_comp_dict: Dictionary with element symbols as keys and their amounts as values for the prototype.
-
-    Returns:
-        List of tuples of element symbols representing allowed substitutions.
-    """
-
-    # Finds what elements can be used for substitution
-    allInRangeSubstitutions = []
-    for c in prototype_comp_dict:
-        inRangeSubstitutions = []
-        val = prototype_comp_dict[c]
-        for e in target_comp_dict:
-            if (
-                target_comp_dict[e] - devs[e] <= val
-                and target_comp_dict[e] + devs[e] >= val
-            ):
-                inRangeSubstitutions += [str(e)]
-        allInRangeSubstitutions.append(inRangeSubstitutions)
-
-    # E.g. [['Al', 'Fe', 'N'], ['Al', 'Fe', 'N'], ['N']]
-    allInRangeSubstitutionPermutations = list(product(*allInRangeSubstitutions))
-    allAllowedSubstitutions = []
-    for irsp in allInRangeSubstitutionPermutations:
-        if len(irsp) == len(set(irsp)):
-            allAllowedSubstitutions += [irsp]
-    # E.g. [('Al', 'Fe', 'N'), ('Fe', 'Al', 'N')]
-
-    return allAllowedSubstitutions
-
-
-# Convenience High-Level API Classes **********************************************************
-
-
+# ── Convenience High-Level API Classes ────────────────────────────────────────
 class CrystALLSearch:
     """
     A self-contained environment for (1) obtaining POSCAR files of ``crystALL`` prototypes from either MPDD or a local
@@ -1280,12 +127,7 @@ class CrystALLSearch:
                 "Target formula must be a string or a pymatgen Composition object"
             )
 
-        with redirect_stdout(io.StringIO()):
-            self.Calculator = (
-                calculator
-                if calculator is not None
-                else Calculator(autoLoad=False, verbose=False)
-            )
+        self.Calculator: Any | None = calculator if calculator is not None else None
 
         self.MPDD: Database | None = None
         self.prototype_path: str | None = None
@@ -1309,34 +151,7 @@ class CrystALLSearch:
 
         print("\nChecking for available calculators on the computer..")
 
-        # Check for pySIPFENN models
-        existingCompatibleModels = set(
-            self.Calculator.findCompatibleModels("KS2022")
-        ).intersection(set(self.Calculator.network_list_available))
-        if existingCompatibleModels:
-            loadedCompatibleModels = set(
-                self.Calculator.findCompatibleModels("KS2022")
-            ).intersection(set(self.Calculator.loadedModels.keys()))
-            if not len(loadedCompatibleModels) > 0:
-                alternative_model = list(
-                    set(self.Calculator.findCompatibleModels("KS2022")).intersection(
-                        set(self.Calculator.network_list_available)
-                    )
-                )[0]
-                with redirect_stdout(io.StringIO()):
-                    self.Calculator.loadModels(network=alternative_model)
-            # Record pySIPFENN available objectives
-            self.available_calculators["pySIPFENN"] = list(
-                set(self.Calculator.findCompatibleModels("KS2022")).intersection(
-                    set(self.Calculator.loadedModels.keys())
-                )
-            )
-        else:
-            user_input = input(
-                "pySIPFENN models not found. Would you like to automatically run `download_pysipfenn`? ([y]/n):"
-            )
-            if user_input.lower() in ("y", ""):
-                self.download_pysipfenn()
+        self.setup_pysipfenn()
 
         # Supported calculators include builtin pySIPFENN and external adapters via entry points
         self.supported_calculators: Dict[str, Any] = {"pySIPFENN": None}
@@ -1411,29 +226,14 @@ class CrystALLSearch:
             AssertionError: If the calculator is not a pySIPFENN Calculator object.
         """
 
+        from pysipfenn import Calculator
+
         assert isinstance(calculator, Calculator), (
             "Calculator must be a Calculator object"
         )
 
-        # pySIPFENN objectives already populated in available_calculators during init or download
-        if "pySIPFENN" not in self.available_calculators:
-            print(
-                "\npySIPFENN objective required for calculation. Run `download_pysipfenn` first."
-            )
-
-        # Add objectives from discovered adapters (classes expose class attribute 'objectives')
-        try:
-            for name, adapter_cls in getattr(self, "supported_calculators", {}).items():
-                if name == "pySIPFENN" or adapter_cls is None:
-                    continue
-                is_avail = getattr(adapter_cls, "is_available", None)
-                if callable(is_avail) and not is_avail():
-                    continue
-                objectives = getattr(adapter_cls, "objectives", []) or []
-                if name not in self.available_calculators:
-                    self.available_calculators[name] = list(objectives)
-        except Exception as e:
-            warnings.warn(f"Adapter objectives aggregation failed: {e}")
+        # available_calculators is already populated in __init__ by the
+        # readiness loop (only ready adapters are included).
 
         if len(self.available_calculators) >= 1 and verbose:
             print("\nObjectives available for calculation:")
@@ -1553,9 +353,8 @@ class CrystALLSearch:
         if self.Calculator is None:
             from pysipfenn import Calculator
 
-            stdout, sys.stdout = sys.stdout, io.StringIO()
-            self.Calculator = Calculator(autoLoad=False, verbose=False)
-            sys.stdout = stdout
+            with redirect_stdout(io.StringIO()):
+                self.Calculator = Calculator(autoLoad=False, verbose=False)
         for attempt in range(retries):
             try:
                 self.Calculator.downloadModels(default_model)
@@ -1607,9 +406,8 @@ class CrystALLSearch:
         if self.Calculator is None:
             from pysipfenn import Calculator
 
-            stdout, sys.stdout = sys.stdout, io.StringIO()
-            self.Calculator = Calculator(autoLoad=False, verbose=False)
-            sys.stdout = stdout
+            with redirect_stdout(io.StringIO()):
+                self.Calculator = Calculator(autoLoad=False, verbose=False)
 
         local_models = [
             model
@@ -1624,18 +422,18 @@ class CrystALLSearch:
     def setup_calculator(self, calculator_name: str) -> None:
         """Stub to setup an external calculator adapter.
 
-        For now, this just registers the adapter's declared objectives into
-        available_calculators so they appear in the objective list, provided
-        the adapter's runtime dependencies are available.
+        For micro-env adapters, this calls ``adapter.setup_env()`` to create
+        the isolated venv and install dependencies. On success, the adapter
+        is registered in ``available_calculators``.
 
         Args:
             calculator_name: Name of the calculator (adapter key).
         """
-        adapter_cls = getattr(self, "supported_calculators", {}).get(calculator_name)
-        if adapter_cls is None:
-            return
-        is_avail = getattr(adapter_cls, "is_available", None)
-        if callable(is_avail) and not is_avail():
+        adapter = getattr(self, "supported_calculators", {}).get(calculator_name)
+        if adapter is None:
+            warnings.warn(
+                f"Calculator '{calculator_name}' not found in supported calculators."
+            )
             return
 
         # Micro-env adapters: create environment
@@ -1648,7 +446,13 @@ class CrystALLSearch:
                 )
                 return
 
-        objectives = list(adapter.objectives) if hasattr(adapter, "objectives") else []
+        raw_objectives = getattr(adapter, "objectives", None)
+        if hasattr(raw_objectives, "codes"):
+            objectives = raw_objectives.codes()
+        elif raw_objectives is not None:
+            objectives = list(raw_objectives)
+        else:
+            objectives = []
         if calculator_name not in self.available_calculators:
             self.available_calculators[calculator_name] = list(objectives)
             print(f"{Fore.GREEN}✔ {calculator_name} ready.{Style.RESET_ALL}")
@@ -1895,8 +699,8 @@ class CrystALLSearch:
             "material.structID", "material.volNormStructID"
         ] = "material.structID",
         limit: int = 1000,
-        devs: Dict[str, int] = None,
-        other_targets: Optional[Dict[str, Any]] = None,
+        devs: Dict[str, int] | None = None,
+        other_targets: Dict[str, Any] | None = None,
     ) -> None:
         """
         Generate prototype materials from the MPDD database based on the target formula.
@@ -1913,7 +717,7 @@ class CrystALLSearch:
         """
 
         assert self.MPDD is not None, (
-            "No database connection identified. Please run `connect_MPDD` first."
+            "No database connection identified. Please run `setup_MPDD` first."
         )
         assert self.collections, (
             "No collections identified. Please provide a list of collections to search in."
@@ -2024,7 +828,11 @@ class CrystALLSearch:
             limit=limit,
             parallel=parallel,
         )
-        inputFiles = natsorted(os.listdir(self.prototype_path))
+        inputFiles = [
+            f
+            for f in natsorted(os.listdir(self.prototype_path))
+            if os.path.splitext(f)[1].casefold() in _STRUCTURE_EXTENSIONS
+        ]
         self.prototypes = [
             {"index": i + 1, "name": file} for i, file in enumerate(inputFiles)
         ]
@@ -2307,8 +1115,6 @@ class CrystALLSearch:
             f"All objectives must exist in predicted objectives. Missing: {missing}"
         )
 
-        import re  # Local import to avoid global pollution if not already imported
-
         expr_template = definition.replace(" ", "")
 
         # Validate and transform #X tokens -> values[X] (0-based)
@@ -2416,7 +1222,7 @@ class CrystALLSearch:
                 if prototype[objective] < cutoff + min_energy
             ]
 
-        # Delete files not in filtered self.prototypes if delete_filtered_structures is True
+        # Delete files not in filtered self.prototypes if delete_filteredout_structures is True
         if delete_filteredout_structures:
             for filename in os.listdir(self.prototype_path):
                 ext = os.path.splitext(filename)[1].casefold()
@@ -3344,114 +2150,7 @@ class CrystALLSearch:
             iplot(figure, filename=file_name)
 
 
-class BaseCalculator:
-    name: str
-    objectives: Sequence[str]
-
-    @classmethod
-    def is_available(cls) -> bool:
-        """Return True if the calculator's runtime dependencies are installed.
-
-        Adapters with optional or platform-specific dependencies can override
-        this method so unavailable calculators are skipped during discovery.
-        """
-        return True
-
-    def run_on_directory(
-        self,
-        path: str,
-        mode: Literal["serial", "parallel"] = "serial",
-        max_workers: int | None = None,
-        objectives: Sequence[str] | None = None,
-    ) -> list[Dict[str, Any]]:
-        """Run calculator over a directory of structure files.
-
-        Args:
-            path: Directory containing structure files.
-            mode: Execution mode hint passed to adapter implementation.
-            objectives: Optional subset of objective names to compute/return. If None, all adapter objectives.
-        """
-        raise NotImplementedError
-
-    @staticmethod
-    def vector_to_scalar(type: str, data: Any) -> Optional[float]:
-        """Generic conversion helper available to all adapters.
-
-        Supported types:
-            - 'rms': Root-mean-square magnitude for multi-dimensional arrays
-            - 'sum': Sum over all elements (for arrays/lists)
-            - 'norm': L2 norm. For >=2D, mean of per-vector norms along the last axis
-            - 'mean': Arithmetic mean over all elements
-            - 'vonMises': Von Mises stress from 3x3 or 6-component tensor (xx,yy,zz,xy,xz,yz)
-
-        Returns a float or None if conversion fails.
-        """
-        try:
-            if type == "rms":
-                arr = np.array(data)
-                if arr.ndim == 0:
-                    return float(abs(arr))
-                if arr.ndim == 1:
-                    return float(np.sqrt(np.mean(arr.astype(float) ** 2)))
-                # For >=2D: compute vector magnitudes along last axis, then RMS over those magnitudes
-                mags_sq = np.sum(arr.astype(float) ** 2, axis=-1)
-                return float(np.sqrt(np.mean(mags_sq)))
-
-            if type == "sum":
-                try:
-                    return float(np.sum(np.array(data, dtype=float)))
-                except Exception:
-                    # Fallback for mixed types (e.g., list of numbers)
-                    return float(sum(data))
-
-            if type == "norm":
-                arr = np.array(data, dtype=float)
-                if arr.ndim == 0:
-                    return float(abs(arr))
-                if arr.ndim == 1:
-                    return float(np.linalg.norm(arr))
-                # For >=2D: compute per-vector L2 norms along last axis, then mean
-                norms = np.linalg.norm(arr, axis=-1)
-                return float(np.mean(norms))
-
-            if type == "mean":
-                arr = np.array(data, dtype=float)
-                return float(np.mean(arr))
-
-            if type == "vonMises":
-                s = np.array(data)
-                if s.shape == (3, 3):
-                    sigma_xx, sigma_yy, sigma_zz = s[0, 0], s[1, 1], s[2, 2]
-                    sigma_xy, sigma_xz, sigma_yz = s[0, 1], s[0, 2], s[1, 2]
-                elif s.shape == (6,):
-                    sigma_xx, sigma_yy, sigma_zz, sigma_xy, sigma_xz, sigma_yz = (
-                        s.tolist()
-                    )
-                else:
-                    flat = s.flatten()
-                    if flat.size >= 6:
-                        sigma_xx, sigma_yy, sigma_zz, sigma_xy, sigma_xz, sigma_yz = (
-                            flat[:6]
-                        )
-                    else:
-                        return None
-                vm = (
-                    (
-                        (sigma_xx - sigma_yy) ** 2
-                        + (sigma_yy - sigma_zz) ** 2
-                        + (sigma_zz - sigma_xx) ** 2
-                    )
-                    / 2.0
-                    + 3.0 * (sigma_xy**2 + sigma_xz**2 + sigma_yz**2)
-                ) ** 0.5
-                return float(vm)
-
-            return None
-        except Exception:
-            return None
-
-
-# Package Metadata **************************************************************************
+# ── Package Metadata ──────────────────────────────────────────────────────────
 try:
     import importlib.metadata
 
@@ -3459,23 +2158,28 @@ try:
         _meta = importlib.metadata.metadata("crystall-search")
     except importlib.metadata.PackageNotFoundError:
         _meta = importlib.metadata.metadata("crystall")
-    _urls = dict(
-        u.split(", ", 1) for u in _meta.get_all("Project-URL", []) if ", " in u
-    )
+    _urls = {
+        k.strip().lower(): v.strip()
+        for k, v in (
+            u.split(", ", 1) for u in _meta.get_all("Project-URL", []) if ", " in u
+        )
+    }
     __name__ = _meta.get("Name")
     __version__ = _meta.get("Version")
-    __release__ = _urls.get("Release")
+    __release__ = _urls.get("release")
     __authors__ = _meta.get("Author") or ", ".join(
         re.sub(r"\s*<.*?>", "", a) for a in _meta.get_all("Author-email", [])
     )
-    __doc__ = _urls.get("Documentation")
-    __rep__ = _urls.get("Repository")
-    __doi__ = _urls.get("DOI")
+    __doc__ = _urls.get("documentation")
+    __rep__ = _urls.get("repository")
+    __doi__ = _urls.get("doi")
 except importlib.metadata.PackageNotFoundError:
     __name__ = "crystall"
     __version__ = "X.X.X"
     __release__ = "YYYY-MM"
-    __authors__ = "Adam Krajewski, Ricardo Amaral"
+    __authors__ = "Ricardo Amaral, Adam Krajewski, Jonathan Siegel"
     __doc__ = "crystALL.mpdd.org"
     __rep__ = "github.com/PhasesResearchLab/crystALL"
     __doi__ = "doi.org/10.xxxx/xxxxx"
+
+__bibtex__ = "@software{amaral-krajewski2026crystall, title={crystALL: A data-driven materials discovery platform}, author={{Amaral, R.} and {Krajewski, A. M.}}, journal={npj Computational Materials}, volume={X}, number={1}, pages={1-10}, year={2026}, publisher={Nature Publishing Group}, doi={10.xxxx.xxxxx-xxxx}}"

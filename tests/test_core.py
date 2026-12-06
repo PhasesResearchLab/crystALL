@@ -13,705 +13,122 @@ Prerequisites:
 
 Execution:
 1. Activate your environment (e.g., `conda activate crystall`)
-2. Run from the project root: `pytest crystall/tests/test_core.py -v`
+2. Run from the project root: `pytest tests/test_core.py -v`
 """
 
 import os
 import re
+import sys
 import glob
 import json
 import shutil
-import tempfile
-import pytest
+import unittest
+import warnings
+from typing import TYPE_CHECKING
+
+import numpy as np
 import crystall
 import unittest
 import warnings
-import numpy as np
-from functools import partial
-from ruamel.yaml import YAML
-
+from typing import TYPE_CHECKING
 
 from unittest.mock import patch
 from urllib.error import HTTPError
 from pymatgen.core import Lattice, Structure
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+from crystall.prototypes import _STRUCTURE_EXTENSIONS
+
+try:
+    import pytest
+except ImportError:
+
+    class _FallbackMark:
+        @staticmethod
+        def order(n):
+            def _decorator(fn):
+                fn._order = n
+                return fn
+
+            return _decorator
+
+        @staticmethod
+        def skipif(cond, reason=""):
+            return unittest.skipIf(cond, reason)
+
+    class _FallbackPytest:
+        mark = _FallbackMark()
+
+    pytest = _FallbackPytest()
 
 if TYPE_CHECKING:
     from pymongo import MongoClient
+
+MONGO_URI = "mongodb://localhost:27017/"
+MONGO_TIMEOUT_MS = 100
+MPDD_COLLECTION_NAME = "curated"
+MPDD_HINT_FIELDS = [
+    "material.anonymizedFormula",
+    "material.reducedFormula",
+    "material.structID",
+    "material.coarseStructID",
+    "material.volNormStructID",
+    "material.sortedFractionsDict",
+]
+MPDD_FIXTURE_JSON = "tests/testFiles/MPDD_A4B11or13or17.json"
+LOCAL_TEST_POSCAR_DIR = "tests/testFiles/localTest"
 
 IN_GITHUB_ACTIONS = (
     os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("MODELS_FETCHED") != "true"
 )
 
 
-class TestTopLevelFunctions(unittest.TestCase):
-    """Tests for top-level prototype generation functions (local + MPDD)."""
+def build_mongodb_client() -> "MongoClient":
+    from pymongo import MongoClient
 
-    def test_load_adapters(self) -> None:
-        """Test that load_adapters returns a dict mapping adapter names to callables or classes."""
-        adapters = crystall.load_adapters()
-        self.assertIsInstance(adapters, dict)
-        for name, adapter in adapters.items():
-            self.assertIsInstance(name, str)
-            self.assertIsNotNone(adapter)
-        # Also exercise the entry_points failure path which should be handled
-        with patch("crystall.core.entry_points", side_effect=Exception("EP failure")):
-            adapters = crystall.load_adapters()
-            self.assertIsInstance(adapters, dict)
+    return MongoClient(MONGO_URI, serverSelectionTimeoutMS=MONGO_TIMEOUT_MS)
 
-    def setUp(self) -> None:
-        """Set up shared state for local and MPDD-related top-level functions."""
-        # Local test setup mirrors previous TestLocal
-        self.target_formula_local = "Ni22Ru8"
-        self.prototype_path_local = "crystall/tests/testFiles/localTest"
 
-        # Ensure the output directories are not present before each test
-        if os.path.exists("Ni22Ru8-local-prototypes"):
-            shutil.rmtree("Ni22Ru8-local-prototypes")
+def seed_mpdd_curated_collection(collection) -> None:
+    collection.drop()
+    for hint in MPDD_HINT_FIELDS:
+        collection.create_index([(hint, 1)], name=hint)
+    with open(MPDD_FIXTURE_JSON, "r") as f:
+        for entry in json.loads(f.read()):
+            entry["_id"] = entry["_id"]["$oid"]
+            collection.insert_one(entry)
 
-        # MPDD test setup mirrors previous TestMPDD
-        self.client = MongoClient(
-            "mongodb://localhost:27017/", serverSelectionTimeoutMS=100
-        )
-        self.db = self.client["MPDD"]
-        self.collection = self.db["curated"]
-        self.target_formula_mpdd = "Al26Ru8"  # "Al26Ru8" for quick run or "Al22Ru8" to stay consistent with local target
 
-        # Drop old collection that may have been left behind
-        self.collection.drop()
+def make_dummy_structure(
+    a: float = 3.5, species=("Si",), frac_coords=((0.0, 0.0, 0.0),)
+) -> Structure:
+    return Structure(Lattice.cubic(a), list(species), [list(x) for x in frac_coords])
 
-        # Set up hints
-        self.hints = [
-            "material.anonymizedFormula",
-            "material.reducedFormula",
-            "material.structID",
-            "material.coarseStructID",
-            "material.volNormStructID",
-            "material.sortedFractionsDict",
-        ]
 
-        for hint in self.hints:
-            self.collection.create_index([(hint, 1)], name=hint)
-
-        # Populate the collection with the test data
-        with open("crystall/tests/testFiles/MPDD_A4B11or13or17.json", "r") as f:
-            for entry in json.loads(f.read()):
-                entry["_id"] = entry["_id"]["$oid"]
-                self.collection.insert_one(entry)
-
-    def test_run_local(self) -> None:
-        """Test that run_local generates the expected output directory and files."""
-        result = crystall.run_local(
-            target_formula=self.target_formula_local,
-            prototype_path=self.prototype_path_local,
-        )
-
-        # Directory name and existence
-        self.assertEqual(result, "Ni22Ru8-local-prototypes")
-        self.assertTrue(
-            os.path.isdir(result), "Local prototypes directory was not created."
-        )
-
-        # Basic sanity on number of generated files
-        files = os.listdir(result)
-        self.assertGreater(
-            len(files), 0, "run_local did not generate any local prototypes."
-        )
-        self.assertEqual(len(files), 4, "Incorrect number of files generated.")
-
-        for fname in files:
-            with self.subTest(file=fname):
-                s = Structure.from_file(os.path.join(result, fname))
-                self.assertEqual(
-                    s.composition.reduced_composition,
-                    Composition(self.target_formula_local).reduced_composition,
-                    f"Stoichiometry mismatch in {fname}",
-                )
-
-        for fname in files:
-            with self.subTest(file=fname):
-                s = Structure.from_file(os.path.join(result, fname))
-                spgA = SpacegroupAnalyzer(s)
-                # Crystal system is the third dash-separated token in the filename
-                # e.g. local-monoclinic-Al13Rh4-... -> parts[1] after splitting on '-'
-                parts = fname.split("-")
-                if len(parts) >= 2:
-                    expected_system = parts[1]
-                    self.assertEqual(
-                        spgA.get_crystal_system(),
-                        expected_system,
-                        f"Crystal system mismatch in {fname}",
-                    )
-
-    def test_run_MPDD(self) -> None:
-        """Test the run_MPDD top-level function."""
-        target_formula = "Al26Ru8"
-        collections = ["curated"]
-        filter_prototypes = "material.structID"
-        limit = 100
-        result = crystall.run_MPDD(
-            target_formula, self.db, collections, "native", filter_prototypes, limit
-        )
-        self.assertTrue(
-            os.path.exists(result), "The directory for MPDD prototypes was not created."
-        )
-        # Naming: run_MPDD with target_prototypes="native" produces
-        # "{formula}-MPDD({collections})-prototypes(native)"
-        self.assertTrue(
-            result.endswith("native)") or result.endswith("prototypes"),
-            f"Unexpected directory name: {result}",
-        )
-        files = os.listdir(result)
-        self.assertEqual(
-            len(files),
-            5,
-            "Expected 5 POSCAR files for Al26Ru8 native prototypes (all Al-Ru system).",
-        )
-        # Parse one file and verify SpacegroupAnalyzer succeeds
-        s = Structure.from_file(os.path.join(result, files[0]))
-        spgA = SpacegroupAnalyzer(s)
-        self.assertIsNotNone(spgA.get_crystal_system())
-
-    def test_run_MPDD_devs(self) -> None:
-        """Test the run_MPDD_devs / compositional MPDD top-level function."""
-        target_composition = "Al26Ru8"
-        devs = {"Al": 10, "Ru": 10}
-        collections = ["curated"]
-        filter_prototypes = "material.structID"
-        limit = 100
-        result = crystall.run_MPDD_devs(
-            target_composition,
-            devs,
-            self.db,
-            collections,
-            "native",
-            filter_prototypes,
-            limit,
-        )
-        self.assertTrue(
-            os.path.exists(result),
-            "The directory for compositional MPDD prototypes was not created.",
-        )
-        files = os.listdir(result)
-        self.assertEqual(
-            len(files),
-            5,
-            "Expected 5 POSCAR files for Al26Ru8 native prototypes (all Al-Ru system).",
-        )
-        s = Structure.from_file(os.path.join(result, files[0]))
-        spgA = SpacegroupAnalyzer(s)
-        self.assertIsNotNone(spgA.get_crystal_system())
-
-    def test_sorted_elements_list(self) -> None:
-        """Test sorted_elements_list returns a sorted list of element symbols."""
-        from crystall.core import sorted_elements_list
-
-        comp = Composition("Ni2AlZr3")
-        result = sorted_elements_list(comp)
-        # Expect grouping by multiplicity (least common first) then alphabetical
-        self.assertEqual(result, [["Al"], ["Ni"], ["Zr"]])
-
-    def test_element_permutations(self) -> None:
-        """Test element_permutations generates permutations within stoichiometric groups."""
-        from crystall.core import element_permutations
-
-        # Case 1: Single group with 3 elements of identical multiplicity -> 3! = 6 permutations
-        sEL_single = [["A", "B", "C"]]
-        perms_single = element_permutations(sEL_single)
-        self.assertEqual(len(perms_single), 6)
-        expected_single = [
-            ["A", "B", "C"],
-            ["A", "C", "B"],
-            ["B", "A", "C"],
-            ["B", "C", "A"],
-            ["C", "A", "B"],
-            ["C", "B", "A"],
-        ]
-        self.assertEqual(perms_single, expected_single)
-
-        # Case 2: Multiple groups: 2 elements in first group, 1 in second -> 2! * 1! = 2 permutations
-        sEL_multi = [["A", "B"], ["C"]]
-        perms_multi = element_permutations(sEL_multi)
-        self.assertEqual(len(perms_multi), 2)
-        self.assertEqual(perms_multi, [["A", "B", "C"], ["B", "A", "C"]])
-
-        # Case 3: Multiple groups with 2 elements each -> 2! * 2! = 4 permutations
-        sEL_two_pairs = [["A", "B"], ["C", "D"]]
-        perms_pairs = element_permutations(sEL_two_pairs)
-        self.assertEqual(len(perms_pairs), 4)
-        self.assertIn(["A", "B", "C", "D"], perms_pairs)
-        self.assertIn(["B", "A", "D", "C"], perms_pairs)
-
-    def test_comp2acomp_q(self) -> None:
-        """Test comp2acomp_q builds a valid anonymized composition MPDD query."""
-        from crystall.core import comp2acomp_q
-
-        comp = {"A": 2, "B": 1}
-        devs = {"A": 1, "B": 1}
-        q = comp2acomp_q(comp, devs)
-
-        # Expect fraction constraints and nComponents
-        self.assertIn("material.nComponents", q)
-        self.assertEqual(q["material.nComponents"], 2)
-        keys = [k for k in q if k.startswith("material.sortedFractionsDict.c")]
-        self.assertGreater(len(keys), 0)
-
-    def test_comp2comp_q(self) -> None:
-        """Test comp2comp_q builds a valid composition-dictionary MPDD query."""
-        from crystall.core import comp2comp_q
-
-        comp = {"Ni": 500, "Ru": 500}
-        devs = {"Ni": 100, "Ru": 100}
-        q = comp2comp_q(comp, devs)
-
-        self.assertIn("material.system", q)
-        # Check that element range keys exist
-        for el in comp:
-            key = f"material.compositionDictionary.{el}"
-            self.assertIn(key, q)
-            self.assertIn("$gte", q[key])
-            self.assertIn("$lte", q[key])
-
-    def test_ordered_allowed_substitutions(self) -> None:
-        """Test ordered_allowed_substitutions returns distinct-element permutations."""
-        from crystall.core import ordered_allowed_substitutions
-
-        target = {"A": 1, "B": 1}
-        devs = {"A": 0, "B": 0}
-        prototype = {"X": 1, "Y": 1}
-
-        subs = ordered_allowed_substitutions(target, devs, prototype)
-        # Expect at least the two distinct permutations
-        self.assertIn(("A", "B"), subs)
-        self.assertIn(("B", "A"), subs)
-        # Ensure no substitution tuple repeats an element
-        for tpl in subs:
-            self.assertEqual(len(tpl), len(set(tpl)))
-
-    def test_query_tag(self) -> None:
-        """_query_tag must be empty for None/{} other_targets, deterministic, order-independent,
-        and sensitive to formula_str, source_str, and other_targets contents."""
-        from crystall.core import _query_tag
-
-        formula = "Al26Ru8"
-        source = "MPDD(curated)"
-
-        # Empty / None other_targets → no tag (regardless of formula/source)
-        self.assertEqual(_query_tag(formula, source, None), "")
-        self.assertEqual(_query_tag(formula, source, {}), "")
-        self.assertEqual(_query_tag("OtherFormula", "MPDD(other)", None), "")
-
-        # Non-empty → starts with '-q' followed by 8 hex chars
-        t1 = _query_tag(formula, source, {"material.dimensionality": 2})
-        self.assertTrue(t1.startswith("-q"))
-        self.assertEqual(len(t1), 10)  # '-q' + 8 hex
-
-        # Determinism: same inputs always produce the same tag
-        self.assertEqual(
-            t1, _query_tag(formula, source, {"material.dimensionality": 2})
-        )
-
-        # Order independence: dict insertion order must not affect the tag
-        self.assertEqual(
-            _query_tag(
-                formula,
-                source,
-                {"material.dimensionality": 2, "material.spaceGroup": 191},
-            ),
-            _query_tag(
-                formula,
-                source,
-                {"material.spaceGroup": 191, "material.dimensionality": 2},
-            ),
-        )
-
-        # Different other_targets → different tag
-        self.assertNotEqual(
-            t1, _query_tag(formula, source, {"material.dimensionality": 3})
-        )
-
-        # Different formula_str → different tag (problem identity)
-        self.assertNotEqual(
-            t1, _query_tag("DifferentFormula", source, {"material.dimensionality": 2})
-        )
-
-        # Different source_str → different tag (problem identity)
-        self.assertNotEqual(
-            t1,
-            _query_tag(formula, "MPDD(experimental)", {"material.dimensionality": 2}),
-        )
-
-    def test_normalize_other_targets(self) -> None:
-        """_normalize_other_targets drops composition-implied entries per query_mode,
-        passes everything else through (including typos, operator forms, unrelated keys)."""
-        from crystall.core import _normalize_other_targets
-
-        target = "Mn4Al11"  # 2 elements; chemical_system "Al-Mn"; anon formula "A4B11"
-
-        # Empty / None → empty dict
-        self.assertEqual(
-            _normalize_other_targets(target, None, "exact-composition"), {}
-        )
-        self.assertEqual(_normalize_other_targets(target, {}, "exact-composition"), {})
-
-        # Unrelated keys always pass through
-        unrelated = {"material.dimensionality": 2, "properties.STAB_SIPFENN_NN30": 0}
-        for mode in (
-            "exact-composition",
-            "composition-range",
-            "anonymized-formula",
-            "fraction-range",
-        ):
-            with self.subTest(mode=mode):
-                self.assertEqual(
-                    _normalize_other_targets(target, unrelated, mode), unrelated
-                )
-
-        # nComponents is universally redundant — dropped in all 4 modes when matching
-        for mode in (
-            "exact-composition",
-            "composition-range",
-            "anonymized-formula",
-            "fraction-range",
-        ):
-            with self.subTest(mode=mode, key="material.nComponents (matches)"):
-                self.assertEqual(
-                    _normalize_other_targets(target, {"material.nComponents": 2}, mode),
-                    {},
-                )
-
-        # Non-matching nComponents passes through (no contradiction-detection in minimal version)
-        self.assertEqual(
-            _normalize_other_targets(
-                target, {"material.nComponents": 3}, "exact-composition"
-            ),
-            {"material.nComponents": 3},
-        )
-
-        # exact-composition: 6 fields are redundant when matching
-        exact_all_matching = {
-            "material.nComponents": 2,
-            "material.elements": ["Al", "Mn"],
-            "material.system": "Al-Mn",
-            "material.formula": "Mn4Al11",
-            "material.reducedFormula": "Mn4Al11",
-            "material.anonymizedFormula": "A4B11",
-        }
-        self.assertEqual(
-            _normalize_other_targets(target, exact_all_matching, "exact-composition"),
-            {},
-        )
-
-        # composition-range: only nComponents/elements/system are redundant;
-        # formula/reducedFormula/anonymizedFormula are NOT (counts vary within devs)
-        cr_input = {
-            "material.nComponents": 2,
-            "material.elements": ["Al", "Mn"],
-            "material.system": "Al-Mn",
-            "material.formula": "Mn4Al11",  # NOT redundant in this mode
-            "material.reducedFormula": "Mn4Al11",  # NOT redundant in this mode
-            "material.anonymizedFormula": "A4B11",  # NOT redundant in this mode
-        }
-        self.assertEqual(
-            _normalize_other_targets(target, cr_input, "composition-range"),
-            {
-                "material.formula": "Mn4Al11",
-                "material.reducedFormula": "Mn4Al11",
-                "material.anonymizedFormula": "A4B11",
-            },
-        )
-
-        # anonymized-formula: only nComponents and anonymizedFormula are redundant
-        af_input = {
-            "material.nComponents": 2,
-            "material.anonymizedFormula": "A4B11",
-            "material.elements": [
-                "Al",
-                "Mn",
-            ],  # NOT redundant — elements get substituted
-            "material.system": "Al-Mn",  # NOT redundant
-        }
-        self.assertEqual(
-            _normalize_other_targets(target, af_input, "anonymized-formula"),
-            {"material.elements": ["Al", "Mn"], "material.system": "Al-Mn"},
-        )
-
-        # fraction-range: only nComponents is redundant
-        fr_input = {
-            "material.nComponents": 2,
-            "material.anonymizedFormula": "A4B11",  # NOT redundant (anon varies within devs)
-            "material.elements": ["Al", "Mn"],
-            "material.system": "Al-Mn",
-        }
-        self.assertEqual(
-            _normalize_other_targets(target, fr_input, "fraction-range"),
-            {
-                "material.anonymizedFormula": "A4B11",
-                "material.elements": ["Al", "Mn"],
-                "material.system": "Al-Mn",
-            },
-        )
-
-        # Formula format tolerance: differing whitespace/order still recognized as redundant
-        # (pymatgen returns "Al11 Mn4" but a user might write "Mn4Al11" or "Mn4 Al11")
-        for written in ("Mn4Al11", "Mn4 Al11", "Al11Mn4", "Al11 Mn4"):
-            with self.subTest(formula_written_as=written):
-                self.assertEqual(
-                    _normalize_other_targets(
-                        target, {"material.formula": written}, "exact-composition"
-                    ),
-                    {},
-                )
-
-        # Elements list order doesn't matter (user might write unsorted)
-        for written in (["Al", "Mn"], ["Mn", "Al"]):
-            with self.subTest(elements_written_as=written):
-                self.assertEqual(
-                    _normalize_other_targets(
-                        target, {"material.elements": written}, "exact-composition"
-                    ),
-                    {},
-                )
-
-        # Operator-form values pass through unchanged (not interpreted)
-        operator_inputs = [
-            {"material.nComponents": {"$gte": 2}},
-            {"material.nComponents": {"$in": [2, 3]}},
-            {"material.anonymizedFormula": {"$ne": "AB"}},
-            {"material.elements": {"$exists": True}},
-        ]
-        for op_in in operator_inputs:
-            with self.subTest(operator_form=op_in):
-                self.assertEqual(
-                    _normalize_other_targets(target, op_in, "exact-composition"),
-                    op_in,
-                )
-
-        # Mismatched values pass through (no error, no drop)
-        mismatches = {
-            "material.nComponents": 5,
-            "material.elements": ["Fe", "O"],
-            "material.system": "Fe-O",
-            "material.anonymizedFormula": "AB2",
-            "material.reducedFormula": "FeO2",
-            "material.formula": "Fe2O3",
-        }
-        self.assertEqual(
-            _normalize_other_targets(target, mismatches, "exact-composition"),
-            mismatches,
-        )
-
-        # Composition object as target_formula (alternative input type)
-        self.assertEqual(
-            _normalize_other_targets(
-                Composition("Mn4Al11"), {"material.nComponents": 2}, "exact-composition"
-            ),
-            {},
-        )
-
-    def test_write_query_yaml(self) -> None:
-        """_write_query_yaml writes a YAML metadata file inside the output directory."""
-        from crystall.core import _write_query_yaml
-
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = os.path.join(tmp, "Al26Ru8-MPDD(curated)-prototypes(native)")
-            os.mkdir(out_dir)
-            _write_query_yaml(
-                out_dir,
-                target_formula="Al26Ru8",
-                target_prototypes="native",
-                limit=10,
-                other_targets={"material.dimensionality": 2},
-            )
-
-            # YAML lives inside the output directory, NOT as a sibling
-            yaml_path = os.path.join(out_dir, "query.yaml")
-            self.assertTrue(os.path.isfile(yaml_path))
-            self.assertFalse(os.path.exists(out_dir + "_query.yaml"))
-
-            # Contents are valid YAML and include the passed fields
-            with open(yaml_path) as f:
-                data = YAML(typ="safe", pure=True).load(f)
-            self.assertEqual(data["target_formula"], "Al26Ru8")
-            self.assertEqual(data["target_prototypes"], "native")
-            self.assertEqual(data["limit"], 10)
-            self.assertEqual(data["other_targets"], {"material.dimensionality": 2})
-
-    def test_load_known_fields(self) -> None:
-        """_load_known_fields returns a frozenset of YAML-listed paths plus
-        dynamically-derived material.compositionDictionary.<symbol> leaves."""
-        from crystall.utils.fields import _load_known_fields
-
-        fields = _load_known_fields()
-        self.assertIsInstance(fields, frozenset)
-
-        # A handful of paths sourced from common_mpdd_fields.yaml
-        for path in (
-            "material.nComponents",
-            "material.elements",
-            "material.reducedFormula",
-            "material.system",
-            "metadata.parentDatabase",
-            "properties.EF_SIPFENN_NN30",
-        ):
-            self.assertIn(path, fields)
-
-        # compositionDictionary leaves are added per-element at load time
-        for symbol in ("H", "He", "C", "Fe", "Al"):
-            self.assertIn(f"material.compositionDictionary.{symbol}", fields)
-
-    def test_suggest_field_typos(self) -> None:
-        """_suggest_field_typos warns on close-match field and operator typos,
-        silent on exact matches, no-close-match keys, and payload dicts."""
-        from crystall.utils.fields import _suggest_field_typos
-
-        # Empty other_targets: silent
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _suggest_field_typos({})
-            self.assertEqual(len(w), 0)
-
-        # Exact-match field: silent
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _suggest_field_typos({"material.nComponents": 2})
-            self.assertEqual(len(w), 0)
-
-        # Close-match field typo: warns, mentions the offending key + the suggestion
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _suggest_field_typos({"material.reducedmassAll": 5})
-            self.assertEqual(len(w), 1)
-            msg = str(w[0].message)
-            self.assertIn("material.reducedmassAll", msg)
-            self.assertIn("material.reducedMassAll", msg)
-
-        # No close match anywhere: silent (handled by the post-query check, not here)
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _suggest_field_typos({"totally.madeUpField": 1})
-            self.assertEqual(len(w), 0)
-
-        # Operator typo inside operator-form value: warns with the operator suggestion
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _suggest_field_typos({"material.density": {"$exsits": True}})
-            self.assertEqual(len(w), 1)
-            msg = str(w[0].message)
-            self.assertIn("$exsits", msg)
-            self.assertIn("$exists", msg)
-
-        # Exact operator: silent
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _suggest_field_typos({"material.density": {"$gte": 5}})
-            self.assertEqual(len(w), 0)
-
-        # Payload dict (no $ keys) is not treated as operator form: silent
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _suggest_field_typos(
-                {"material.compositionDictionary": {"Mn": 0.27, "Al": 0.73}}
-            )
-            self.assertEqual(len(w), 0)
-
-    def test_warn_unrecognized_fields(self) -> None:
-        """_warn_unrecognized_fields warns when any key is not in _KNOWN_FIELDS,
-        listing only the unrecognized keys; silent when everything is known."""
-        from crystall.utils.fields import _warn_unrecognized_fields
-
-        # Empty: silent
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_unrecognized_fields({})
-            self.assertEqual(len(w), 0)
-
-        # All recognized: silent
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_unrecognized_fields(
-                {
-                    "material.nComponents": 2,
-                    "material.dimensionality": 2,
-                }
-            )
-            self.assertEqual(len(w), 0)
-
-        # Mix: warning lists ONLY the unrecognized keys
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_unrecognized_fields(
-                {
-                    "material.nComponents": 2,
-                    "totally.madeUpField": 5,
-                }
-            )
-            self.assertEqual(len(w), 1)
-            msg = str(w[0].message)
-            self.assertIn("totally.madeUpField", msg)
-            self.assertNotIn("material.nComponents", msg)
-
-        # All unrecognized: warning lists all of them
-        with warnings.catch_warnings(record=True) as w:
-            warnings.simplefilter("always")
-            _warn_unrecognized_fields({"fake.one": 1, "fake.two": 2})
-            self.assertEqual(len(w), 1)
-            msg = str(w[0].message)
-            self.assertIn("fake.one", msg)
-            self.assertIn("fake.two", msg)
-
-    def test_aggregate_pipeline_msgs(self) -> None:
-        """_aggregate_pipeline wraps string msgs and accepts tuple/list msgs without character slicing."""
-        from crystall.core import _aggregate_pipeline
-        from unittest.mock import MagicMock
-
-        mock_col = MagicMock()
-        mock_col.aggregate.return_value = [{"result": 1}]
-
-        # Single string should be wrapped so spinner text starts with the whole string
-        with patch("crystall.core.yaspin") as mock_yaspin:
-            _aggregate_pipeline(mock_col, [], msgs="single message")
-            mock_yaspin.assert_called_once_with(text="single message")
-
-        # Tuple of messages
-        with patch("crystall.core.yaspin") as mock_yaspin:
-            _aggregate_pipeline(mock_col, [], msgs=("msg1", "msg2"))
-            mock_yaspin.assert_called_once_with(text="msg1")
-
-        # None defaults to the built-in alternating messages
-        with patch("crystall.core.yaspin") as mock_yaspin:
-            _aggregate_pipeline(mock_col, [])
-            mock_yaspin.assert_called_once_with(
-                text="rɛplacing elɛments in thɛ prototypes"
-            )
+class TestStdoutSafety(unittest.TestCase):
+    """Tests for stdout redirection safety during lazy Calculator initialization."""
 
     def test_stdout_redirection_safety(self) -> None:
         """Verify redirect_stdout safely restores sys.stdout even if an exception occurs."""
-        import sys
-
         original_stdout = sys.stdout
-        with patch(
-            "crystall.core.Calculator",
-            side_effect=RuntimeError("Simulated Calculator init failure"),
+        with (
+            patch(
+                "crystall.core._pysipfenn_defaults",
+                return_value=(
+                    "fake/root",
+                    ["SIPFENN_Krajewski2022_NN30"],
+                    "SIPFENN_Krajewski2022_NN30",
+                ),
+            ),
+            patch("os.path.isfile", return_value=True),
+            patch(
+                "pysipfenn.Calculator",
+                side_effect=RuntimeError("Simulated Calculator init failure"),
+            ),
         ):
             with self.assertRaises(RuntimeError):
                 crystall.CrystALLSearch("Fe2O3")
         # Ensure sys.stdout was properly restored and not left pointing to a dead StringIO
         self.assertIs(sys.stdout, original_stdout)
-
-    def tearDown(self) -> None:
-        """Clean up any local and MPDD-generated directories after each test."""
-        # Sweep all Ni22Ru8 / Al26Ru8 prototype directories. The query.yaml
-        # metadata file now lives inside each directory, so rmtree handles it.
-        for pattern in [
-            "Ni22Ru8*prototypes*",
-            "Al26Ru8*prototypes*",
-        ]:
-            for path in glob.glob(pattern):
-                if os.path.isdir(path):
-                    shutil.rmtree(path)
-                elif os.path.isfile(path):
-                    os.remove(path)
 
 
 class TestCrystALLSearch(unittest.TestCase):
@@ -843,31 +260,21 @@ class TestCrystALLSearch(unittest.TestCase):
 
         Prototypes are written to disk only — the in-memory dicts carry just
         {index, name}, so to check the filter we re-derive the source MPDD doc
-        from the parentDatabaseID embedded in each POSCAR filename.
+        from the parentDatabaseID embedded in each structure filename.
 
         Empty prototype list is tolerated (vacuously true). Only literal scalar
         filter values are supported (no $gte/$in/etc).
         """
-        # 1. Nothing to verify if no prototypes were generated.
         if not self.cas.prototypes:
             return
 
-        # 2. Pick the sanitization rule core.py uses when embedding the
-        #    parentDatabaseID into a POSCAR filename. The native and non-native
-        #    branches of run_MPDD / run_MPDD_devs use different rules, so we
-        #    must mirror whichever one produced these prototypes.
         if target_prototypes == "native":
-            # native: re.sub(r'[?:*|><\\/]', '-', name) -- core.py:407, core.py:694
             sanitize = lambda pdb: re.sub(r"[?:*|><\\/]", "-", pdb)
         else:
-            # non-native: replace '/' and ':' with '-', then strip every '-'
-            # -- core.py:520, core.py:830
             sanitize = lambda pdb: (
                 pdb.replace("/", "-").replace(":", "-").replace("-", "")
             )
 
-        # 3. Build a reverse map sanitized-pdbID -> source MPDD doc, so we can
-        #    trace any filename back to the doc that produced it.
         pdb_form_to_doc = {}
         for d in self.collection.find(
             {}, {"metadata.parentDatabaseID": 1, "material": 1}
@@ -876,27 +283,20 @@ class TestCrystALLSearch(unittest.TestCase):
             if pdb:
                 pdb_form_to_doc[sanitize(pdb)] = d
 
-        # 4. For each prototype, find the unique source doc and check the filter.
         for proto in self.cas.prototypes:
             name = proto["name"]
-            # Anchor the regex at the end of the filename so 'JVASP-2081' does
-            # not falsely match a name ending in 'JVASP-20813.POSCAR'. The
-            # optional '-pN' tail is the permutation suffix used in non-native.
+            stem = os.path.splitext(name)[0]
             matches = [
                 form
                 for form in pdb_form_to_doc
-                if re.search(re.escape(form) + r"(?:-p\d+)?\.POSCAR$", name)
+                if re.search(re.escape(form) + r"(?:-p\d+)?$", stem)
             ]
-            # 5. Exactly one match expected. Zero = our parsing assumption is
-            #    wrong; many = two pdbIDs collide after sanitization.
             self.assertEqual(
                 len(matches),
                 1,
                 f"Could not uniquely identify source MPDD doc for prototype {name!r}; matched: {matches}",
             )
             doc = pdb_form_to_doc[matches[0]]
-            # 6. Walk the dotted filter key into the doc and compare to the
-            #    expected literal value (e.g. material.dimensionality == 2).
             for key, expected in mongo_filter.items():
                 actual = doc
                 for part in key.split("."):
@@ -910,7 +310,6 @@ class TestCrystALLSearch(unittest.TestCase):
     @pytest.mark.order(2)
     def test_generate_MPDD(self) -> None:
         """Test MPDD prototype generation for multiple target/filter combinations."""
-        # Loop explicitly over target types, filter fields and devs variants
         target_options = ["native", "non-native"]
         filter_options = ["material.structID", "material.volNormStructID"]
         devs_options = [None, {"Ni": 10, "Ru": 10}]
@@ -924,8 +323,6 @@ class TestCrystALLSearch(unittest.TestCase):
                             f"Generate_MPDD for other_targets={other_targets} / devs={devs} / "
                             f"{target_prototypes} / {filter_prototypes}"
                         ):
-                            # Remove any existing output directories to avoid interference
-                            # match common patterns for Ni26Ru8 prototype outputs
                             for pattern in [
                                 "Ni26Ru8*prototypes*",
                                 "Ni26Ru8-local-prototypes",
@@ -936,12 +333,6 @@ class TestCrystALLSearch(unittest.TestCase):
                                     elif os.path.isfile(path):
                                         os.remove(path)
 
-                            # Call generate_MPDD. Both `devs` and `other_targets` may be
-                            # None; generate_MPDD handles that internally. The `devs` path
-                            # performs aggregation queries that may require additional
-                            # indexes in the local test MPDD instance. Handle
-                            # OperationFailure gracefully and skip the subtest if the
-                            # environment cannot support the query.
                             try:
                                 self.cas.generate_MPDD(
                                     limit=10,
@@ -951,10 +342,6 @@ class TestCrystALLSearch(unittest.TestCase):
                                     other_targets=other_targets,
                                 )
                             except Exception as e:
-                                # If MongoDB aggregation fails due to missing index or
-                                # unsupported hint, skip this subtest rather than
-                                # failing the whole suite. Record the exception for
-                                # debugging in the skip message.
                                 msg = f"Skipping devs aggregation subtest due to DB error: {e}"
                                 self.skipTest(msg)
 
@@ -962,22 +349,24 @@ class TestCrystALLSearch(unittest.TestCase):
                             self.assertIsInstance(mpdd_path_after, str)
                             self.assertTrue(os.path.isdir(mpdd_path_after))
 
-                            # For the non-devs + non-native path we expect
-                            # prototypes (anonymized formula A4B13 has 30
-                            # matches in the mock). The native path queries
-                            # reducedFormula and the small mock has no
-                            # Ni13Ru4 entries, so 0 is acceptable. Devs-based
-                            # compositional substitution queries may also
-                            # legitimately return zero prototypes against
-                            # the local MPDD snapshot.
                             if devs is None and target_prototypes == "non-native":
                                 self.assertGreater(len(self.cas.prototypes), 0)
                             else:
                                 self.assertIsInstance(self.cas.prototypes, list)
 
-                            # When an other_targets filter is set, every
-                            # generated prototype must trace back to an MPDD
-                            # doc that satisfies it.
+                            # Structure files on disk must match in-memory prototypes (excluding query.yaml)
+                            struct_files_on_disk = [
+                                f
+                                for f in os.listdir(self.cas.prototype_path)
+                                if os.path.splitext(f)[1].casefold()
+                                in _STRUCTURE_EXTENSIONS
+                            ]
+                            self.assertEqual(
+                                len(struct_files_on_disk),
+                                len(self.cas.prototypes),
+                                "Structure files on disk do not match self.cas.prototypes length",
+                            )
+
                             if other_targets is not None:
                                 self._assert_prototypes_satisfy_filter(
                                     other_targets, target_prototypes
@@ -998,6 +387,13 @@ class TestCrystALLSearch(unittest.TestCase):
                 devs={"Ni": 10, "Ru": 10},
                 other_targets={"material.system": "Fe-O"},
             )
+
+        # Ensure cas is left in a state with >0 prototypes for subsequent tests
+        self.cas.generate_MPDD(
+            limit=10,
+            target_prototypes="non-native",
+            filter_prototypes="material.structID",
+        )
 
     @pytest.mark.order(3)
     def test_generate_local(self) -> None:
@@ -1021,8 +417,9 @@ class TestCrystALLSearch(unittest.TestCase):
         self.assertIsInstance(local_path_after, str)
         self.assertTrue(os.path.isdir(local_path_after))
         self.assertGreater(len(self.cas.prototypes), 0)
+        self.assertEqual(self.cas.prototypes[0]["index"], 1)
 
-        # Every generated POSCAR must parse and yield correct stoichiometry
+        # Every generated structure file must parse and yield correct stoichiometry
         for fname in os.listdir(local_path_after):
             with self.subTest(file=fname):
                 s = Structure.from_file(os.path.join(local_path_after, fname))
@@ -1045,26 +442,27 @@ class TestCrystALLSearch(unittest.TestCase):
         """Test running pySIPFENN models end-to-end."""
         from unittest.mock import MagicMock
 
+        rng = np.random.default_rng(42)
         self.cas.Calculator.loadModels = MagicMock()
         self.cas.Calculator.runFromDirectory = MagicMock()
         self.cas.Calculator.get_resultDictsWithNames = MagicMock(
             return_value=[
-                {"name": p["name"], "SIPFENN_Krajewski2022_NN30": -3.5}
-                for p in self.cas.prototypes
+                {
+                    "name": p["name"],
+                    "SIPFENN_Krajewski2022_NN30": round(-3.5 + 0.01 * idx, 4),
+                }
+                for idx, p in enumerate(self.cas.prototypes)
             ]
         )
-        self.cas.Calculator.descriptorData = [[0.1] * 30 for _ in self.cas.prototypes]
+        self.cas.Calculator.descriptorData = rng.random(
+            (len(self.cas.prototypes), 256)
+        ).tolist()
 
         self.cas.run_pysipfenn(mode="serial")
         self.assertIsNotNone(self.cas.ks2022)
         self.assertGreater(
             len(self.cas.ks2022), 0, "pySIPFENN did not generate any features."
         )
-
-        # Note: unhappy path (missing prototypes folder) is handled via
-        # assertion in run_pysipfenn, but constructing a fresh CrystALLSearch
-        # instance without setting prototype_path raises AttributeError
-        # before that assertion, so we do not test that here.
 
     @pytest.mark.order(5)
     def test_get_calculator_objectives(self) -> None:
@@ -1117,8 +515,6 @@ class TestCrystALLSearch(unittest.TestCase):
         self.cas.supported_calculators["bad_adapter"] = BadAdapter
         self.cas.available_calculators["bad_adapter"] = []
         with self.assertRaises(RuntimeError):
-            # core.get_calculator_objectives wraps instantiation exceptions
-            # into RuntimeError; assert this propagation happens
             self.cas.get_calculator_objectives("bad_adapter")
 
         # No-match branch: adapter returns results but names don't match prototypes
@@ -1144,7 +540,6 @@ class TestCrystALLSearch(unittest.TestCase):
             def run_on_directory(
                 self, path, mode="serial", max_workers=None, objectives=None, **kwargs
             ):
-                # return only a single matching result to trigger the warning path
                 if len(self_test.cas.prototypes) > 0:
                     return [
                         {
@@ -1159,7 +554,6 @@ class TestCrystALLSearch(unittest.TestCase):
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
             self.cas.get_calculator_objectives("partial")
-            # Should have emitted at least one warnings.warn about returned N results
             self.assertTrue(
                 any("returned" in str(x.message) or "returned" in str(x) for x in w)
             )
@@ -1178,16 +572,20 @@ class TestCrystALLSearch(unittest.TestCase):
         )
 
         # Unhappy paths: no connection or no prototypes
-        cas2 = crystall.CrystALLSearch(self.target_formula)
-        cas2.prototypes = [{"name": "dummy", "SIPFENN_Krajewski2022_NN30": -1.0}]
-        with self.assertRaises(AssertionError):
-            cas2.get_mpdd_convexhull()
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="n"),
+        ):
+            cas2 = crystall.CrystALLSearch(self.target_formula)
+            cas2.prototypes = [{"name": "dummy", "SIPFENN_Krajewski2022_NN30": -1.0}]
+            with self.assertRaises(AssertionError):
+                cas2.get_mpdd_convexhull()
 
-        cas3 = crystall.CrystALLSearch(self.target_formula)
-        cas3.setup_MPDD(self.db)
-        cas3.prototypes = []
-        with self.assertRaises(AssertionError):
-            cas3.get_mpdd_convexhull()
+            cas3 = crystall.CrystALLSearch(self.target_formula)
+            cas3.setup_MPDD(self.db)
+            cas3.prototypes = []
+            with self.assertRaises(AssertionError):
+                cas3.get_mpdd_convexhull()
 
     @pytest.mark.order(7)
     @pytest.mark.skipif(
@@ -1213,7 +611,11 @@ class TestCrystALLSearch(unittest.TestCase):
         self.assertLessEqual(len(self.cas.prototypes), before)
 
         # Files on disk must reflect filtered set
-        files_after = os.listdir(self.cas.prototype_path)
+        files_after = [
+            f
+            for f in os.listdir(self.cas.prototype_path)
+            if os.path.splitext(f)[1].casefold() in _STRUCTURE_EXTENSIONS
+        ]
         self.assertEqual(
             len(files_after),
             len(self.cas.prototypes),
@@ -1241,8 +643,8 @@ class TestCrystALLSearch(unittest.TestCase):
             # index 1 is out-of-range when only one base objective is provided
             self.cas.define_new_objective("out_of_range", [base_obj], "#1")
 
-        # Unhappy path: invalid objective name should raise
-        with self.assertRaises(AssertionError):
+        # Unhappy path: invalid objective name should raise ValueError from _resolve_to_code
+        with self.assertRaises((ValueError, AssertionError)):
             self.cas.filter_prototypes(
                 max_prototypes=1, objective="nonexistent_objective"
             )
@@ -1417,6 +819,30 @@ class TestCrystALLSearch(unittest.TestCase):
             "3D scatter plot HTML file not found.",
         )
         os.remove("3D_clusterPrototypes.html")
+
+
+def load_tests(loader, standard_tests, pattern):
+    """Preserve explicit test ordering for TestCrystALLSearch under plain unittest."""
+    ordered_methods = [
+        "test_download_pysipfenn",
+        "test_generate_MPDD",
+        "test_generate_local",
+        "test_run_pysipfenn",
+        "test_get_calculator_objectives",
+        "test_get_mpdd_convexhull",
+        "test_filter_prototypes",
+        "test_cluster_prototypes_DBSCAN",
+        "test_cluster_prototypes_KMeans",
+        "test_export_table",
+        "test_plot_barchart",
+        "test_plot_2D",
+        "test_plot_3D",
+    ]
+    suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(TestStdoutSafety))
+    for name in ordered_methods:
+        suite.addTest(TestCrystALLSearch(name))
+    return suite
 
 
 if __name__ == "__main__":

@@ -21,6 +21,15 @@ import numpy as np
 from typing import Any, Sequence, List, Dict, Literal
 
 from duecredit import BibTeX, Doi, due
+from crystall.prototypes import _STRUCTURE_EXTENSIONS
+
+
+def _is_structure_file(filename: str) -> bool:
+    """Return True if *filename* has a whitelisted structure extension or stem (e.g. POSCAR)."""
+    stem, ext = os.path.splitext(filename)
+    return (ext.casefold() in _STRUCTURE_EXTENSIONS) or (
+        not ext and f".{stem.casefold()}" in _STRUCTURE_EXTENSIONS
+    )
 
 json_path = Path(__file__).parent / "duecredit.json"
 with open(json_path, "r", encoding="utf-8") as _f:
@@ -1425,11 +1434,11 @@ class BaseCalculator:
             raise FileNotFoundError(f"Directory not found: {path}")
         self._print_run_section("run_on_directory", os.path.basename(path))
 
-        # Collect all files in the directory
+        # Collect all structure files in the directory (skipping metadata such as query.yaml)
         file_paths = sorted(
             os.path.join(path, f)
             for f in os.listdir(path)
-            if os.path.isfile(os.path.join(path, f))
+            if os.path.isfile(os.path.join(path, f)) and _is_structure_file(f)
         )
 
         if not file_paths:

@@ -7,13 +7,15 @@ import re
 import math
 import json
 import time
+import hashlib
 import threading
 import concurrent.futures
 
-from typing import Union, List, Dict, Literal, Tuple, Iterable
+from typing import Any, Sequence, Union, List, Dict, Literal, Tuple, Iterable
 
 from natsort import natsorted
 from colorama import Fore, Style
+from ruamel.yaml import YAML
 from yaspin import yaspin
 
 from itertools import groupby, permutations, product
@@ -24,17 +26,187 @@ from pymongo.database import Database
 from pymatgen.core import Structure, Composition, Element
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
+from crystall.utils.fields import _suggest_field_typos, _warn_unrecognized_fields
+
 # ── Format Detection ──────────────────────────────────────────────────────────
 
 _STRUCTURE_FORMATS: dict[str, list[str]] = {
     # key   = structure file format
-    # value = [*accepted_extensions] (no dots)
-    # value[0] is the extension crystALL uses when writing.
-    "poscar": ["vasp", "poscar"],
+    # value = [*accepted_extensions]; value[0] is the extension crystALL uses when writing.
+    # Every format must be supported by both pymatgen (Structure.from_file) and
+    # ASE (ase.io.read).
+    "poscar": ["vasp", "poscar", "contcar"],
     "cif": ["cif", "mcif"],
     "xyz": ["xyz"],
     "json": ["json"],
+    "xsf": ["xsf"],
+    "cssr": ["cssr"],
+    "res": ["res"],
+    "pwmat": ["pwmat"],
 }
+
+_STRUCTURE_EXTENSIONS = frozenset(
+    f".{ext}" for exts in _STRUCTURE_FORMATS.values() for ext in exts
+)
+"""Filename extensions accepted as crystal-structure inputs, derived from
+`_STRUCTURE_FORMATS`. Used to whitelist files when iterating a prototype
+directory, so metadata and other non-structure files are skipped automatically.
+"""
+
+
+def _query_tag(
+    formula_str: str, source_str: str, other_targets: Dict[str, Any] | None
+) -> str:
+    """Return a deterministic short suffix uniquely identifying the prototype-search
+    problem, or '' when `other_targets` is empty/None.
+
+    When `other_targets` is provided, the digest encodes the target formula (and
+    devs, when present, via `formula_str`), the source database + collections
+    (via `source_str`), and the filter dict — so the tag distinguishes runs that
+    differ in any of these. When `other_targets` is empty, no tag is appended:
+    such runs are already unambiguously named by `formula_str` and `source_str`.
+    """
+    if not other_targets:
+        return ""
+    payload = json.dumps(
+        {
+            "formula": formula_str,
+            "source": source_str,
+            "other_targets": other_targets,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    digest = hashlib.md5(payload.encode()).hexdigest()[:8]
+    return f"-q{digest}"
+
+
+def _normalize_other_targets(
+    target_formula: Union[str, Composition],
+    other_targets: Dict[str, Any] | None,
+    query_mode: Literal[
+        "exact-composition",
+        "composition-range",
+        "anonymized-formula",
+        "fraction-range",
+    ],
+) -> Dict[str, Any]:
+    """Drop entries from `other_targets` whose values are implied by `target_formula`
+    given the `query_mode` (which describes what the implicit MPDD query matches).
+
+    - 'exact-composition' — matches reducedFormula. Implies nComponents, elements,
+      system, formula, reducedFormula, anonymizedFormula.
+    - 'composition-range' — matches compositionDictionary ± devs. Elements pinned,
+      counts vary. Implies nComponents, elements, system.
+    - 'anonymized-formula' — matches anonymizedFormula. Implies nComponents,
+      anonymizedFormula.
+    - 'fraction-range' — matches sortedFractionsDict ± devs. Only nComponents.
+
+    Values that don't match — typos, contradictions, Mongo operator forms — pass
+    through unchanged; Mongo handles them.
+    """
+    if not other_targets:
+        return {}
+
+    composition = (
+        target_formula
+        if isinstance(target_formula, Composition)
+        else Composition(target_formula)
+    )
+    target_elements = sorted(e.symbol for e in composition.elements)
+
+    redundant_keys = {"material.nComponents"}
+    if query_mode == "exact-composition":
+        redundant_keys |= {
+            "material.elements",
+            "material.system",
+            "material.formula",
+            "material.reducedFormula",
+            "material.anonymizedFormula",
+        }
+    elif query_mode == "composition-range":
+        redundant_keys |= {"material.elements", "material.system"}
+    elif query_mode == "anonymized-formula":
+        redundant_keys |= {"material.anonymizedFormula"}
+
+    def is_redundant(key: str, value: Any) -> bool:
+        if key not in redundant_keys:
+            return False
+        if key == "material.nComponents":
+            return value == len(target_elements)
+        if key == "material.elements":
+            return isinstance(value, list) and sorted(value) == target_elements
+        if key == "material.system":
+            return value == composition.chemical_system
+        if key == "material.anonymizedFormula":
+            return value == composition.anonymized_formula
+        if key == "material.reducedFormula":
+            return value == composition.reduced_formula
+        if key == "material.formula":
+            try:
+                return Composition(value) == composition
+            except (ValueError, TypeError):
+                return False
+        return False
+
+    return {k: v for k, v in other_targets.items() if not is_redundant(k, v)}
+
+
+def _write_query_yaml(out_dir: str, **fields: Any) -> None:
+    """Write a `query.yaml` metadata file inside `out_dir` recording the run's parameters.
+
+    Lets a human (or future code) recover the exact inputs that produced a folder,
+    even when the directory name only encodes them via a short hash.
+    """
+    path = os.path.join(out_dir, "query.yaml")
+    with open(path, "w") as f:
+        YAML(typ="safe", pure=True).dump(dict(sorted(fields.items())), f)
+
+
+def _aggregate_pipeline(
+    collection,
+    pipeline: List[Dict[str, Any]],
+    hint: Dict[str, int] | None = None,
+    msgs: Union[Sequence[str], str] | None = None,
+    interval: float = 0.6,
+) -> List[Dict[str, Any]]:
+    """
+    Run a MongoDB aggregate() call while displaying a yaspin spinner whose text
+    cycles through a short list of status messages.
+    """
+    if isinstance(msgs, str):
+        msgs = (msgs,)
+    elif msgs is None:
+        msgs = (
+            "rɛplacing elɛments in thɛ prototypes",
+            "replacing ɛlemɛnts in the prototypɛs",
+            "rɛplacing ɛlɛments in the prototypes",
+            "replacing elemɛnts in thɛ prototypɛs",
+        )
+
+    aggregate_kwargs: Dict[str, Any] = {"allowDiskUse": True}
+    if hint is not None:
+        aggregate_kwargs["hint"] = hint
+
+    with yaspin(text=msgs[0]) as sp:
+        stop_evt = threading.Event()
+
+        def cycle() -> None:
+            i = 0
+            while not stop_evt.is_set():
+                sp.text = msgs[i % len(msgs)]
+                i += 1
+                time.sleep(interval)
+
+        t = threading.Thread(target=cycle, daemon=True)
+        t.start()
+        try:
+            result = list(collection.aggregate(pipeline, **aggregate_kwargs))
+        finally:
+            stop_evt.set()
+            t.join(timeout=2)
+
+    return result
 
 
 def _read_structure_format(
@@ -382,6 +554,7 @@ def run_MPDD(
     target_prototypes: Literal["native", "non-native"],
     filter_prototypes: Literal["material.structID", "material.volNormStructID"],
     limit: int,
+    other_targets: Dict[str, Any] | None = None,
     file_format: str = "poscar",
 ) -> str:
     """
@@ -394,6 +567,10 @@ def run_MPDD(
         target_prototypes: Specifies whether to use 'native' or 'non-native' compositions.
         filter_prototypes: Specifies the prototype filter to use.
         limit: The maximum number of prototypes to generate.
+        other_targets: Optional dictionary of additional target parameters E.g., {'field': 'value'}.
+            This specifies the "$match" stage of the aggregation pipeline and can be used to
+            further filter the MPDD entries. The field should be a valid field in the MPDD
+            documents, and the value can be a specific value or a query operator (e.g., {'$gte': value}).
         file_format: Output format alias (e.g. ``"vasp"``, ``"cif"``, ``"xyz"``).
             Defaults to ``"poscar"`` (written with .vasp extension).
 
@@ -434,8 +611,17 @@ def run_MPDD(
     formula_str = str(target_formula).replace(" ", "")
     source_str = f"MPDD({'-'.join(collections)})"
 
+    other_targets = other_targets or {}
+    assert isinstance(other_targets, dict), "other_targets must be a dict"
+    other_targets = _normalize_other_targets(
+        composition,
+        other_targets,
+        "exact-composition" if target_prototypes == "native" else "anonymized-formula",
+    )
+    _suggest_field_typos(other_targets)
+
     if target_prototypes == "native":
-        out_dir = f"{formula_str}-{source_str}-prototypes(native)"
+        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes(native)"
 
         try:
             os.mkdir(out_dir)
@@ -445,11 +631,22 @@ def run_MPDD(
                 "Directory for MPDD prototypes already exist.\nPrototypes will be overwritten/updated.\n"
             )
 
+        if other_targets:
+            _write_query_yaml(
+                out_dir,
+                target_formula=formula_str,
+                target_prototypes="native",
+                filter_prototypes=filter_prototypes,
+                collections=collections,
+                limit=limit,
+                other_targets=other_targets,
+            )
+
         for col in collections:
             print("Looking through: " + col)
 
             pipeline = [
-                {"$match": {"material.reducedFormula": rFormula}},
+                {"$match": {"material.reducedFormula": rFormula, **other_targets}},
                 {
                     "$group": {
                         "_id": "$" + filter_prototypes,
@@ -465,29 +662,9 @@ def run_MPDD(
                 },
             ]
 
-            _msgs = (
-                "rɛplacing elɛments in thɛ prototypes",
-                "replacing ɛlemɛnts in the prototypɛs",
-                "rɛplacing ɛlɛments in the prototypes",
-                "replacing elemɛnts in thɛ prototypɛs",
+            facet_out = _aggregate_pipeline(
+                MPDD[col], pipeline, msgs=("matching native candidates",)
             )
-            with yaspin(text=_msgs[0]) as sp:
-                _stop_evt = threading.Event()
-
-                def _cycle():
-                    i = 0
-                    while not _stop_evt.is_set():
-                        sp.text = _msgs[i % len(_msgs)]
-                        i += 1
-                        time.sleep(0.6)
-
-                _t = threading.Thread(target=_cycle, daemon=True)
-                _t.start()
-                try:
-                    facet_out = list(MPDD[col].aggregate(pipeline, allowDiskUse=True))
-                finally:
-                    _stop_evt.set()
-                    _t.join(timeout=2)
 
             facet = facet_out[0] if facet_out else {"data": [], "meta": []}
             aggregated_data = facet.get("data", [])
@@ -498,6 +675,8 @@ def run_MPDD(
                 f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
                 f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
             )
+            if total_groups == 0:
+                _warn_unrecognized_fields(other_targets)
 
             for entry in aggregated_data:
                 e = entry["document"]
@@ -560,7 +739,7 @@ def run_MPDD(
         else:
             print("Target composition indicates discrete element substitution.\n")
 
-        out_dir = f"{formula_str}-{source_str}-prototypes"
+        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes"
         print(
             f"Final Prototype Directory: {Fore.LIGHTBLACK_EX}{Style.BRIGHT}{out_dir}{Style.RESET_ALL}"
         )
@@ -573,6 +752,17 @@ def run_MPDD(
                 f"{Fore.RED}Final directory already exist: Prototypes will be overwritten/updated.{Style.RESET_ALL}\n"
             )
 
+        if other_targets:
+            _write_query_yaml(
+                out_dir,
+                target_formula=formula_str,
+                target_prototypes="non-native",
+                filter_prototypes=filter_prototypes,
+                collections=collections,
+                limit=limit,
+                other_targets=other_targets,
+            )
+
         # Substitute over all prototypes over all of their permutations
         allS = 0
         for col in collections:
@@ -581,7 +771,7 @@ def run_MPDD(
             )
 
             pipeline = [
-                {"$match": {"material.anonymizedFormula": aFormula}},
+                {"$match": {"material.anonymizedFormula": aFormula, **other_targets}},
                 {
                     "$group": {
                         "_id": "$" + filter_prototypes,
@@ -597,35 +787,11 @@ def run_MPDD(
                 },
             ]
 
-            _msgs = (
-                "rɛplacing elɛments in thɛ prototypes",
-                "replacing ɛlemɛnts in the prototypɛs",
-                "rɛplacing ɛlɛments in the prototypes",
-                "replacing elemɛnts in thɛ prototypɛs",
+            facet_out = _aggregate_pipeline(
+                MPDD[col],
+                pipeline,
+                hint={"material.anonymizedFormula": 1},
             )
-            with yaspin(text=_msgs[0]) as sp:
-                _stop_evt = threading.Event()
-
-                def _cycle():
-                    i = 0
-                    while not _stop_evt.is_set():
-                        sp.text = _msgs[i % len(_msgs)]
-                        i += 1
-                        time.sleep(0.6)
-
-                _t = threading.Thread(target=_cycle, daemon=True)
-                _t.start()
-                try:
-                    facet_out = list(
-                        MPDD[col].aggregate(
-                            pipeline,
-                            hint={"material.anonymizedFormula": 1},
-                            allowDiskUse=True,
-                        )
-                    )
-                finally:
-                    _stop_evt.set()
-                    _t.join(timeout=2)
 
             facet = facet_out[0] if facet_out else {"data": [], "meta": []}
             aggregated_data = facet.get("data", [])
@@ -637,6 +803,8 @@ def run_MPDD(
                 f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
                 f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
             )
+            if total_groups == 0:
+                _warn_unrecognized_fields(other_targets)
 
             candidates = []
             for entry in aggregated_data:
@@ -644,6 +812,9 @@ def run_MPDD(
                 s = Structure.from_dict(json.loads(prototype["material"]["mgJSON"]))
                 permuts = element_permutations(
                     sorted_elements_list(Composition(s.formula))
+                )
+                assert permuts, (
+                    "No allowed substitutions found for the given composition. This indicates incorrect prototype identification or target stoichiometry."
                 )
                 spGroupA = SpacegroupAnalyzer(s)
 
@@ -685,6 +856,7 @@ def run_MPDD_devs(
     target_prototypes: Literal["native", "non-native"],
     filter_prototypes: Literal["material.structID", "material.volNormStructID"],
     limit: int,
+    other_targets: Dict[str, Any] | None = None,
     file_format: str = "poscar",
 ) -> str:
     """
@@ -698,6 +870,10 @@ def run_MPDD_devs(
         target_prototypes: Specifies whether to use 'native' or 'non-native' compositions.
         filter_prototypes: Specifies the prototype filter to use.
         limit: The maximum number of prototypes to generate.
+        other_targets: Optional dictionary of additional target parameters E.g., {'field': 'value'}.
+            Merged into the "$match" stage of the aggregation pipeline to further filter MPDD entries.
+            Values can be specific values or query operators (e.g., {'$gte': value}).
+            Cannot override the composition/fraction keys produced from target_formula and devs.
         file_format: Output format alias (e.g. ``"vasp"``, ``"cif"``, ``"xyz"``).
             Defaults to ``"poscar"`` (written with .vasp extension).
 
@@ -731,13 +907,29 @@ def run_MPDD_devs(
         for el, amt in composition.as_dict().items()
     }
 
+    other_targets = other_targets or {}
+    assert isinstance(other_targets, dict), "other_targets must be a dict"
+    other_targets = _normalize_other_targets(
+        composition,
+        other_targets,
+        "composition-range" if target_prototypes == "native" else "fraction-range",
+    )
+    _suggest_field_typos(other_targets)
+
     print("\nSearching for structure prototypes for: " + formula_str)
     print("Using MPDD Database with collections: " + ", ".join(collections))
 
     if target_prototypes == "native":
         # ── Try to find materials already in the MPDD database ──────────────────────
 
-        out_dir = f"{formula_str}-{source_str}-prototypes(native)"
+        # Query for matching MPDD entries
+        nativeQuery = comp2comp_q(target_composition_dict, devs)
+        if nativeQuery.keys() & other_targets.keys():
+            raise ValueError(
+                f"other_targets cannot contain keys produced by the composition query: {sorted(nativeQuery.keys() & other_targets.keys())}"
+            )
+
+        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes(native)"
 
         try:
             os.mkdir(out_dir)
@@ -747,15 +939,24 @@ def run_MPDD_devs(
                 "Directory for MPDD prototypes already exist: Prototypes will be overwritten/updated.\n"
             )
 
-        # Query for matching MPDD entries
-        nativeQuery = comp2comp_q(target_composition_dict, devs)
+        if other_targets:
+            _write_query_yaml(
+                out_dir,
+                target_formula=formula_str,
+                target_prototypes="native",
+                filter_prototypes=filter_prototypes,
+                collections=collections,
+                limit=limit,
+                devs=devs,
+                other_targets=other_targets,
+            )
 
         targetPresent = 0
         for col in collections:
             print("Looking through: " + col)
 
             pipeline = [
-                {"$match": nativeQuery},
+                {"$match": {**nativeQuery, **other_targets}},
                 {
                     "$group": {
                         "_id": "$" + filter_prototypes,
@@ -771,29 +972,9 @@ def run_MPDD_devs(
                 },
             ]
 
-            _msgs = (
-                "rɛplacing elɛments in thɛ prototypes",
-                "replacing ɛlemɛnts in the prototypɛs",
-                "rɛplacing ɛlɛments in the prototypes",
-                "replacing elemɛnts in thɛ prototypɛs",
+            facet_out = _aggregate_pipeline(
+                MPDD[col], pipeline, msgs=("matching native candidates",)
             )
-            with yaspin(text=_msgs[0]) as sp:
-                _stop_evt = threading.Event()
-
-                def _cycle():
-                    i = 0
-                    while not _stop_evt.is_set():
-                        sp.text = _msgs[i % len(_msgs)]
-                        i += 1
-                        time.sleep(0.6)
-
-                _t = threading.Thread(target=_cycle, daemon=True)
-                _t.start()
-                try:
-                    facet_out = list(MPDD[col].aggregate(pipeline, allowDiskUse=True))
-                finally:
-                    _stop_evt.set()
-                    _t.join(timeout=2)
 
             facet = facet_out[0] if facet_out else {"data": [], "meta": []}
             aggregated_data = facet.get("data", [])
@@ -804,6 +985,8 @@ def run_MPDD_devs(
                 f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
                 f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
             )
+            if total_groups == 0:
+                _warn_unrecognized_fields(other_targets)
 
             for entry in aggregated_data:
                 e = entry["document"]
@@ -842,6 +1025,10 @@ def run_MPDD_devs(
 
         # Sorted fractions dictionary query
         sortedFractionsDictQuery = comp2acomp_q(target_composition_dict, devs)
+        if sortedFractionsDictQuery.keys() & other_targets.keys():
+            raise ValueError(
+                f"other_targets cannot contain keys produced by the fractions query: {sorted(sortedFractionsDictQuery.keys() & other_targets.keys())}"
+            )
 
         # ── Count prototypes ────────────────────────────────────────────────────────
 
@@ -856,7 +1043,7 @@ def run_MPDD_devs(
 
         # ── Substitution elements combination ───────────────────────────────────────
 
-        out_dir = f"{formula_str}-{source_str}-prototypes"
+        out_dir = f"{formula_str}-{source_str}{_query_tag(formula_str, source_str, other_targets)}-prototypes"
         print("Final Prototype Directory: " + out_dir)
 
         try:
@@ -865,6 +1052,18 @@ def run_MPDD_devs(
         except FileExistsError:
             print(
                 "Final directory already exist.\nPrototypes will be overwritten/updated.\n"
+            )
+
+        if other_targets:
+            _write_query_yaml(
+                out_dir,
+                target_formula=formula_str,
+                target_prototypes="non-native",
+                filter_prototypes=filter_prototypes,
+                collections=collections,
+                limit=limit,
+                devs=devs,
+                other_targets=other_targets,
             )
 
         # All generated prototypes
@@ -877,7 +1076,7 @@ def run_MPDD_devs(
             print("Looking through: " + col)
 
             pipeline = [
-                {"$match": sortedFractionsDictQuery},
+                {"$match": {**sortedFractionsDictQuery, **other_targets}},
                 {
                     "$group": {
                         "_id": "$" + filter_prototypes,
@@ -893,44 +1092,20 @@ def run_MPDD_devs(
                 },
             ]
 
-            _msgs = (
-                "rɛplacing elɛments in thɛ prototypes",
-                "replacing ɛlemɛnts in the prototypɛs",
-                "rɛplacing ɛlɛments in the prototypes",
-                "replacing elemɛnts in thɛ prototypɛs",
+            facet_out = _aggregate_pipeline(
+                MPDD[col],
+                pipeline,
+                hint={
+                    "material.sortedFractionsDict.c1": 1,
+                    "material.sortedFractionsDict.c2": 1,
+                    "material.sortedFractionsDict.c3": 1,
+                    "material.sortedFractionsDict.c4": 1,
+                    "material.sortedFractionsDict.c5": 1,
+                    "material.sortedFractionsDict.c6": 1,
+                    "material.sortedFractionsDict.c7": 1,
+                    "material.sortedFractionsDict.c8": 1,
+                },
             )
-            with yaspin(text=_msgs[0]) as sp:
-                _stop_evt = threading.Event()
-
-                def _cycle():
-                    i = 0
-                    while not _stop_evt.is_set():
-                        sp.text = _msgs[i % len(_msgs)]
-                        i += 1
-                        time.sleep(0.6)
-
-                _t = threading.Thread(target=_cycle, daemon=True)
-                _t.start()
-                try:
-                    facet_out = list(
-                        MPDD[col].aggregate(
-                            pipeline,
-                            hint={
-                                "material.sortedFractionsDict.c1": 1,
-                                "material.sortedFractionsDict.c2": 1,
-                                "material.sortedFractionsDict.c3": 1,
-                                "material.sortedFractionsDict.c4": 1,
-                                "material.sortedFractionsDict.c5": 1,
-                                "material.sortedFractionsDict.c6": 1,
-                                "material.sortedFractionsDict.c7": 1,
-                                "material.sortedFractionsDict.c8": 1,
-                            },
-                            allowDiskUse=True,
-                        )
-                    )
-                finally:
-                    _stop_evt.set()
-                    _t.join(timeout=2)
 
             facet = facet_out[0] if facet_out else {"data": [], "meta": []}
             aggregated_data = facet.get("data", [])
@@ -941,6 +1116,8 @@ def run_MPDD_devs(
                 f"Total number of filtered structures: {Fore.GREEN}{Style.BRIGHT}{total_groups}{Style.RESET_ALL}"
                 f"{f' (limited to {Fore.RED}{Style.BRIGHT}{limit}{Style.RESET_ALL})' if limit < total_groups else ''}"
             )
+            if total_groups == 0:
+                _warn_unrecognized_fields(other_targets)
 
             candidates = []
             for entry in aggregated_data:
@@ -957,6 +1134,10 @@ def run_MPDD_devs(
 
                 oAS = ordered_allowed_substitutions(
                     target_composition_dict, devs, cDict
+                )
+
+                assert oAS, (
+                    "No allowed substitutions found for the given composition. This indicates incorrect prototype identification or target stoichiometry."
                 )
 
                 permutNList += [len(oAS)]
@@ -1114,9 +1295,9 @@ def ordered_allowed_substitutions(
     target_comp_dict: Dict[str, int],
     devs: Dict[str, int],
     prototype_comp_dict: Dict[str, int],
-) -> List[List[str]]:
+) -> List[Tuple[str, ...]]:
     """
-    Return elements grouped by their occurrence in the formula, starting from the least common.
+    Return all valid ordered element substitution tuples for a prototype structure within allowed compositional deviations.
 
     Args:
         target_comp_dict: Dictionary with element symbols as keys and their amounts as values.
@@ -1124,7 +1305,7 @@ def ordered_allowed_substitutions(
         prototype_comp_dict: Dictionary with element symbols as keys and their amounts as values for the prototype.
 
     Returns:
-        List of lists of element symbols representing allowed substitutions.
+        List of tuples of element symbols representing allowed substitutions.
     """
 
     # Finds what elements can be used for substitution

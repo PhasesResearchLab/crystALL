@@ -63,12 +63,39 @@ dependencies = [
     "plotly",
 ]
 
-[tool.setuptools]
-packages = { find = { exclude = ["paper", "oldfiles"] } }
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0.0",
+    "pytest-cov",
+    "pytest-order",
+    "flask",
+]
+docs = [
+    "sphinx>5.0.0",
+    "sphinx-rtd-theme>=1.3.0",
+    "sphinx-rtd-size",
+    "sphinx-autodoc-typehints",
+    "sphinx-github-changelog>=1.2.1",
+    "myst-nb>=0.17.2",
+]
+dev = [
+    "crystall-search[test,docs]",
+    "black",
+    "flake8",
+    "isort",
+]
+
+[tool.setuptools.packages.find]
+include = ["crystall*"]
+
+[tool.setuptools.package-data]
+"crystall" = ["*.json"]
+"crystall.adapters" = ["*.json"]
+"crystall.utils" = ["*.yaml"]
 
 [project.urls]
-documentation = "https://crystall.readthedocs.io"
-repository = "https://github.com/PhasesResearchLab/crystALL"
+"Documentation" = "https://crystall.readthedocs.io"
+"Repository" = "https://github.com/PhasesResearchLab/crystALL"
 
 [project.entry-points."crystall.calculators"]
 ALIGNN = "crystall.adapters.alignn:AlignnAdapter"
