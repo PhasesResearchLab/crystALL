@@ -1,17 +1,19 @@
-name: NoDeps Tests Mac
+name: MacOS (core)
 
 on: 
   push:
     branches: [main]
     paths:
       - 'crystall/**'
-      - '.github/workflows/nodeps_tests_mac.yaml'
+      - '.github/workflows/coreTests_Mac.yaml'
+      - 'pyproject.toml'
   
   pull_request:
     branches: [main]
     paths:
       - 'crystall/**'
-      - '.github/workflows/nodeps_tests_mac.yaml'
+      - '.github/workflows/coreTests_Mac.yaml'
+      - 'pyproject.toml'
 
   workflow_dispatch:
 
@@ -24,16 +26,25 @@ jobs:
       fail-fast: false
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       
       - name: Install and run MongoDB
         run: |
+          brew trust mongodb/brew
           brew tap mongodb/brew
-          brew install mongodb-community@8.0
-          brew services start mongodb/brew/mongodb-community@8.0
-    
+          brew install mongodb-community@9.0
+          brew services start mongodb/brew/mongodb-community@9.0
+          for i in {1..30}; do
+            if command -v mongosh >/dev/null 2>&1; then
+              mongosh --quiet --eval "db.adminCommand('ping')" >/dev/null 2>&1 && break
+            else
+              nc -z localhost 27017 >/dev/null 2>&1 && break
+            fi
+            sleep 1
+          done
+
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
@@ -41,11 +52,9 @@ jobs:
       
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --upgrade setuptools
-          python -m pip install wheel flask pytest pytest-order
-          python -m pip install 'dgl==2.2.0' -f https://data.dgl.ai/wheels/torch-2.3/repo.html
-          python -m pip install -e .
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch==2.7.0"
+          python -m pip install -e ".[test]"
 
       - name: Test with pytest
         env:

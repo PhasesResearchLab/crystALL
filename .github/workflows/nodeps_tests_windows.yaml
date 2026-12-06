@@ -1,17 +1,19 @@
-name: NoDeps Tests Windows
+name: Windows (core)
 
 on: 
   push:
     branches: [main]
     paths:
       - 'crystall/**'
-      - '.github/workflows/nodeps_tests_windows.yaml'
+      - '.github/workflows/coreTests_Windows.yaml'
+      - 'pyproject.toml'
   
   pull_request:
     branches: [main]
     paths:
       - 'crystall/**'
-      - '.github/workflows/nodeps_tests_windows.yaml'
+      - '.github/workflows/coreTests_Windows.yaml'
+      - 'pyproject.toml'
 
   workflow_dispatch:
 
@@ -24,15 +26,27 @@ jobs:
       fail-fast: false
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Start MongoDB (Windows)
+      - name: Install and start MongoDB (Windows)
         run: |
-          Set-Service mongodb -StartupType Automatic          
-          Start-Service -Name mongodb
-    
+          if (-not (Get-Service -Name MongoDB -ErrorAction SilentlyContinue)) {
+            choco install mongodb --no-progress -y
+          }
+          Set-Service -Name MongoDB -StartupType Automatic
+          Start-Service -Name MongoDB
+          for ($i = 0; $i -lt 30; $i++) {
+            try {
+              $tcp = New-Object System.Net.Sockets.TcpClient("127.0.0.1", 27017)
+              $tcp.Close()
+              break
+            } catch {
+              Start-Sleep -Seconds 1
+            }
+          }
+
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
@@ -40,14 +54,13 @@ jobs:
       
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install --upgrade setuptools
-          python -m pip install wheel flask pytest pytest-order
-          python -m pip install 'dgl==2.2.0' -f https://data.dgl.ai/wheels/torch-2.3/repo.html
-          python -m pip install -e .
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch==2.7.0+cpu"
+          python -m pip install -e ".[test]"
 
       - name: Test with pytest
         env:
+          PYTHONUTF8: "1"
           OMP_NUM_THREADS: 1
           MKL_NUM_THREADS: 1
           NUMEXPR_NUM_THREADS: 1

@@ -1,17 +1,19 @@
-name: NoDeps Tests Linux
+name: Linux (core)
 
 on: 
   push:
     branches: [main]
     paths:
       - 'crystall/**'
-      - '.github/workflows/nodeps_tests_linux.yaml'
+      - '.github/workflows/coreTests_LinuxUbuntu.yaml'
+      - 'pyproject.toml'
   
   pull_request:
     branches: [main]
     paths:
       - 'crystall/**'
-      - '.github/workflows/nodeps_tests_linux.yaml'
+      - '.github/workflows/coreTests_LinuxUbuntu.yaml'
+      - 'pyproject.toml'
   
   workflow_dispatch:
 
@@ -23,16 +25,21 @@ jobs:
         python-version: ["3.11", "3.12"]
       fail-fast: false
     runs-on: ubuntu-latest
+    services:
+      mongodb:
+        image: mongo:9.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongosh --eval 'db.runCommand({ping: 1})' --quiet"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Start MongoDB
-        uses: supercharge/mongodb-github-action@1.11.0
-        with:
-          mongodb-version: '8.0'
+      - uses: actions/checkout@v7
     
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
@@ -51,8 +58,8 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --upgrade setuptools
           python -m pip install wheel flask pytest pytest-order pytest-cov
-          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch==2.3.0+cpu" "torchvision==0.18.0+cpu" "torchdata==0.9.0"
-          python -m pip install --no-deps 'dgl==2.2.0' -f https://data.dgl.ai/wheels/torch-2.3/repo.html
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu "torch==2.7.0+cpu" "torchvision==0.22.0+cpu" "torchdata==0.9.0"
+          python -m pip install --no-deps 'dgl==2.5.0' -f https://data.dgl.ai/wheels/torch-2.6/repo.html
           python -m pip install -e .
 
       - name: Test with pytest
@@ -71,7 +78,7 @@ jobs:
 
       - name: Upload coverage report
         if: ${{ matrix.python-version == '3.11' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-xml-${{ github.run_id }}-${{ matrix.python-version }}
           path: coverage.xml

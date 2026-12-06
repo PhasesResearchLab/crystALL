@@ -3,34 +3,47 @@ requires = ["setuptools>=61.0", "setuptools-scm"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "crystall"
-version = "0.6.0"
+name = "crystall-search"
+version = "0.6.4"
 authors = [
   { name="Ricardo Amaral", email="rna5137@psu.edu" },
   { name="Adam Krajewski", email="adam@phaseslab.org" },
   { name="Jonathan Siegel", email="jwsiegel@tamu.edu" },
 ]
+license = "MIT"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Development Status :: 3 - Beta",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Topic :: Scientific/Engineering",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Chemistry",
     "Topic :: Scientific/Engineering :: Physics",
-    "Topic :: Database :: Front-Ends",
 ]
-description = "Pure data-driven structure prediction combining MPDD's Big Data (ALL 'crystals') from DFT with high-throughput substitutions, stability predictions, candidate selection, and DFT+experiment validation. Developed since 2021 and demonstrated in the identification of new atomic structures in Nd-Bi and Al-Fe systems."
+keywords = [
+    "materials-science",
+    "crystallography",
+    "crystal-structure-prediction",
+    "materials-discovery",
+    "machine-learning",
+    "ergodic-ensembles",
+    "convex-hull",
+    "mpdd",
+    "optimade",
+]
+description = "Data-driven crystal structure prediction and ergodic candidate ensemble discovery beyond the convex hull, embracing structural diversity and compositional uncertainty. Under name crystall-search on PyPI."
 readme = "README.md"
 
 requires-python = ">=3.11, <3.13"
 dependencies = [
-    "pysipfenn>=0.16.0",
-    "pymatgen>=2024.2.20",
-    "spglib==2.0.2",
-    "numpy>=1.26.0",
+    "pysipfenn>=0.18.0",
+    "pymatgen>=2024.2.20, <=2025.10.7",
+    "emmet-core>=0.87.0",
+    "spglib>=2.5.0",
+    "numpy>=2.0.0",
     "tqdm>=4.65.0",
     "nbformat>=5",
     "natsort>=8.3.0",
@@ -46,6 +59,8 @@ dependencies = [
     "uv",
     "duecredit",
     "optimade[http_client]>=1.0",
+    "pandas",
+    "plotly",
 ]
 
 [tool.setuptools]

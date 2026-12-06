@@ -7,10 +7,13 @@ docs/_build
 **/.pytest_cache
 *.pyc
 *.egg-info
+**/dist
 
 # Test and temporary files
 **/*-prototypes*
 **/*-candidates*
+**/localTest-*
+**/curated-*
 
 # General
 .DS_Store
