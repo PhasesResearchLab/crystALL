@@ -87,6 +87,7 @@ def _configure_duecredit_output() -> None:
     ``References`` section prefixed by the crystALL courtesy banner.
     """
     os.environ.setdefault("DUECREDIT_OUTPUTS", "stdout")
+    os.environ.setdefault("DUECREDIT_STYLE", "harvard1")
 
     def _patched_dump(self, **kwargs):
         collector = self._DueSwitch__collectors[True]
