@@ -111,8 +111,7 @@ class AlignnAdapter(BaseCalculator):
             A list of package installation shell commands.
         """
         return [
-            "pip install 'dgl==2.2.0' -f https://data.dgl.ai/wheels/torch-2.3/repo.html",
-            "pip install 'mpdd-alignn>=1.0.6'",
+            "pip install 'numpy<2.0' 'torch==2.2.1' 'mpdd-alignn>=1.3.0'",
         ]
 
     # ── Execution Interface ───────────────────────────────────────────────────
