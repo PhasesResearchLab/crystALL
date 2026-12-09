@@ -41,6 +41,12 @@ DispatchPrimitive = str | int | float | bool | None
 DispatchSpec = tuple[tuple[str, DispatchPrimitive], ...]
 
 
+def _objectives_json_key(dir_path: str, filename: str) -> str:
+    """Return the flat ``'<dir_name>/<file_name>'`` key used in ``objectives.json``."""
+    dir_name = os.path.basename(os.path.abspath(dir_path))
+    return f"{dir_name}/{filename}" if dir_name else filename
+
+
 def _load_objectives_json(path: str) -> dict[str, Any]:
     if not os.path.isfile(path):
         return {}
@@ -53,13 +59,13 @@ def _load_objectives_json(path: str) -> dict[str, Any]:
 
 def _upsert_objectives_json(
     json_path: str,
-    filename: str,
+    entry_key: str,
     new_objectives: dict[str, Any],
 ) -> None:
     data = _load_objectives_json(json_path)
-    entry = data.get(filename, {"objectives": {}})
+    entry = data.get(entry_key, {"objectives": {}})
     entry.setdefault("objectives", {}).update(new_objectives)
-    data[filename] = entry
+    data[entry_key] = entry
     tmp = json_path + ".tmp"
     try:
         with open(tmp, "w") as f:
@@ -1114,6 +1120,10 @@ class BaseCalculator:
         - **Directory** → parent of the target directory:
           ``{parent_of_path}/objectives.json``
 
+        Entries inside ``objectives.json`` are keyed by ``"{dir_name}/{file_name}"``
+        (via :func:`_objectives_json_key`) so sibling directories sharing the same
+        ``objectives.json`` do not overwrite or cross-hit identical structure filenames.
+
         This convention ensures all adapters (including piped static adapters
         called by ``MLIPAdapter``) always read from and write to the same file
         for a given physical target location, with no adapter-specific path logic.
@@ -1392,10 +1402,11 @@ class BaseCalculator:
         json_path = self._results_json_path(file_path)
         data = _load_objectives_json(json_path)
         filename = os.path.basename(file_path)
+        entry_key = _objectives_json_key(os.path.dirname(file_path), filename)
         requested_keys = (
             list(objectives) if objectives is not None else self.objectives.codes()
         )
-        entry = data.get(filename)
+        entry = data.get(entry_key)
         if _is_done(entry, requested_keys):
             entry = dict(entry)
             entry["name"] = filename
@@ -1407,7 +1418,7 @@ class BaseCalculator:
         if not results:
             return {"name": filename, "objectives": {}}
         result = results[0]
-        _upsert_objectives_json(json_path, filename, result.get("objectives", {}))
+        _upsert_objectives_json(json_path, entry_key, result.get("objectives", {}))
         return result
 
     def run_on_directory(
@@ -1457,7 +1468,7 @@ class BaseCalculator:
 
         for fp in file_paths:
             filename = os.path.basename(fp)
-            entry = data.get(filename)
+            entry = data.get(_objectives_json_key(path, filename))
             if _is_done(entry, requested_keys):
                 cached = dict(entry)
                 cached["name"] = filename
@@ -1478,7 +1489,9 @@ class BaseCalculator:
                     )
                     for res in chunk_results:
                         _upsert_objectives_json(
-                            json_path, res.get("name", ""), res.get("objectives", {})
+                            json_path,
+                            _objectives_json_key(path, res.get("name", "")),
+                            res.get("objectives", {}),
                         )
                     fresh_results.extend(chunk_results)
             else:
@@ -1490,7 +1503,9 @@ class BaseCalculator:
                 )
                 for res in fresh_results:
                     _upsert_objectives_json(
-                        json_path, res.get("name", ""), res.get("objectives", {})
+                        json_path,
+                        _objectives_json_key(path, res.get("name", "")),
+                        res.get("objectives", {}),
                     )
 
         return skip_results + fresh_results

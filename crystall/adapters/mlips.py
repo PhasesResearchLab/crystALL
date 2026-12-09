@@ -30,6 +30,7 @@ from crystall.calculators import (
     Objective,
     ObjectiveRegistry,
     _load_objectives_json,
+    _objectives_json_key,
     _upsert_objectives_json,
     _is_done,
 )
@@ -537,7 +538,7 @@ class MLIPAdapter(BaseCalculator):
                 parsed = self._run_static_pipe_single(saved_path, parsed)
                 _upsert_objectives_json(
                     self._results_json_path(abs_path),
-                    filename,
+                    _objectives_json_key(output_dir, filename),
                     parsed.get("objectives", {}),
                 )
             else:
@@ -709,7 +710,7 @@ class MLIPAdapter(BaseCalculator):
             for res in all_mlip_results:
                 _upsert_objectives_json(
                     self._results_json_path(abs_path),
-                    res["name"],
+                    _objectives_json_key(abs_path, res["name"]),
                     res.get("objectives", {}),
                 )
 
