@@ -663,6 +663,8 @@ class MLIPAdapter(BaseCalculator):
             optimizer: ASE optimizer name.
             fmax: Force convergence threshold.
             persist_traj: Whether to persist the ASE trajectory file after relaxation.
+            results_dir: Optional explicit path for the output directory.
+                Defaults to ``{parent_of_path}/{model_name}_{input_dir_basename}``.
             **kwargs: Additional kwargs forwarded to the worker request.
 
         Returns:
