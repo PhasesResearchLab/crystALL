@@ -18,10 +18,59 @@ from colorama import Fore, Style
 from dataclasses import dataclass
 
 import numpy as np
-from typing import Any, Sequence, List, Dict, Literal
+from typing import Any, Sequence, List, Dict, Literal, Tuple, Union
 
-from duecredit import BibTeX, Doi, due
-from crystall.prototypes import _STRUCTURE_EXTENSIONS
+
+# ── Format Detection ──────────────────────────────────────────────────────────
+
+_STRUCTURE_FORMATS: dict[str, list[str]] = {
+    # key   = structure file format
+    # value = [*accepted_extensions]; value[0] is the extension crystALL uses when writing.
+    # Every format must be supported by both pymatgen (Structure.from_file) and
+    # ASE (ase.io.read).
+    "poscar": ["vasp", "poscar", "contcar"],
+    "cif": ["cif", "mcif"],
+    "xyz": ["xyz"],
+    "json": ["json"],
+    "xsf": ["xsf"],
+    "cssr": ["cssr"],
+    "res": ["res"],
+    "pwmat": ["pwmat"],
+}
+
+_STRUCTURE_EXTENSIONS = frozenset(
+    f".{ext}" for exts in _STRUCTURE_FORMATS.values() for ext in exts
+)
+"""Filename extensions accepted as crystal-structure inputs, derived from
+`_STRUCTURE_FORMATS`. Used to whitelist files when iterating a prototype
+directory, so metadata and other non-structure files are skipped automatically.
+"""
+
+
+def _read_structure_format(
+    filepath: Union[str, os.PathLike], file_format: str | None = None
+) -> Tuple[str, str] | None:
+    """Determine structure format, preferring file_format override if provided.
+
+    Args:
+        filepath: Path to the structure file.
+        file_format: Optional file format override.
+
+    Returns:
+        A tuple of (pymatgen_format, write_extension) or None if the format is not recognized.
+    """
+    if file_format:
+        alias = file_format.lower().lstrip(".")
+    else:
+        alias = Path(filepath).suffix.lower().lstrip(".")
+        if not alias:
+            return None
+
+    for fmt, aliases in _STRUCTURE_FORMATS.items():
+        if alias in aliases:
+            return fmt, f".{aliases[0]}"
+
+    return None
 
 
 def _is_structure_file(filename: str) -> bool:
@@ -31,9 +80,119 @@ def _is_structure_file(filename: str) -> bool:
         not ext and f".{stem.casefold()}" in _STRUCTURE_EXTENSIONS
     )
 
-json_path = Path(__file__).parent / "duecredit.json"
-with open(json_path, "r", encoding="utf-8") as _f:
-    _BACKEND_CITATIONS = json.load(_f)
+
+# ── Adapter-only Lazy DueCredit Setup ─────────────────────────────────────────
+
+_DUECREDIT_PREFIX = (
+    "\n[DueCredit-Report] If you use crystALL in your research, please do the due:"
+)
+_DUECREDIT_COLLECTOR: Any = None
+_BACKEND_CITATIONS: dict[str, Any] | None = None
+
+
+def _load_backend_citations() -> dict[str, Any]:
+    global _BACKEND_CITATIONS
+    if _BACKEND_CITATIONS is None:
+        json_path = Path(__file__).parent / "duecredit.json"
+        with open(json_path, "r", encoding="utf-8") as f:
+            _BACKEND_CITATIONS = json.load(f)
+    return _BACKEND_CITATIONS
+
+
+def _ensure_duecredit() -> Any:
+    """Initialize an isolated DueCreditCollector for crystALL adapters only.
+
+    Avoids ``due.activate(True)`` so ``DueCreditInjector`` never hooks or cites
+    standard scientific dependencies (numpy, pandas, scipy, sklearn, matplotlib).
+    """
+    global _DUECREDIT_COLLECTOR
+    if _DUECREDIT_COLLECTOR is not None:
+        return _DUECREDIT_COLLECTOR
+
+    import atexit
+    import re
+    from colorama import Back
+    from duecredit import BibTeX
+    from duecredit.collector import DueCreditCollector
+    from duecredit.io import TextOutput, get_text_rendering
+    from crystall import __bibtex__
+
+    os.environ.setdefault("DUECREDIT_OUTPUTS", "stdout")
+    os.environ.setdefault("DUECREDIT_STYLE", "harvard-cite-them-right")
+
+    class _DuecreditTextOutput(TextOutput):
+        """TextOutput variant that emits only the crystALL References section."""
+
+        def dump(
+            self, tags: list[str] | None = None, path_prefix: str | None = None
+        ) -> None:
+            packages, modules, objects = self._get_collated_citations(tags)
+            pmo = {**packages, **modules, **objects}
+            if path_prefix is not None:
+                pmo = {
+                    p: cits
+                    for p, cits in pmo.items()
+                    if p == path_prefix or p.startswith(path_prefix + ".")
+                }
+            if not pmo:
+                return
+
+            lines: list[str] = [f"{Back.WHITE}{Fore.BLACK}\n{_DUECREDIT_PREFIX}"]
+            printed_keys: list[str] = []
+            for path in sorted(pmo):
+                for cit in pmo[path]:
+                    ek = cit.entry.key
+                    if ek in printed_keys:
+                        continue
+                    label = (
+                        "crystALL:software"
+                        if path == "crystall"
+                        else (
+                            path.split(".")[-1] + ":method"
+                            if path.startswith("crystall.")
+                            else path
+                        )
+                    )
+                    try:
+                        rendered = get_text_rendering(
+                            cit.entry, style=self.style
+                        ).strip()
+                    except ValueError:
+                        rendered = get_text_rendering(
+                            cit.entry, style="harvard1"
+                        ).strip()
+                    raw = getattr(cit.entry, "_rawentry", None)
+                    doi_match = (
+                        re.search(r"doi=\{([^}]+)\}", raw, re.IGNORECASE | re.DOTALL)
+                        if isinstance(raw, str)
+                        else None
+                    )
+                    doi_text = f" DOI: {doi_match.group(1).strip()}" if doi_match else ""
+                    lines.append(f"\n\n • {rendered}{doi_text} [{label}]")
+                    printed_keys.append(ek)
+            lines.append(f"\n{Style.RESET_ALL}\n")
+            self.fd.write("".join(lines))
+
+    collector = DueCreditCollector()
+    collector.cite(
+        BibTeX(__bibtex__.replace("@software", "@misc", 1)),
+        description=(
+            "crystALL: Data-driven candidate structure ensemble generation "
+            "beyond the convex hull"
+        ),
+        path="crystall",
+        tags=["reference-implementation"],
+        cite_module=False,
+    )
+
+    def _dump_duecredit() -> None:
+        _DuecreditTextOutput(fd=sys.stdout, collector=collector).dump(
+            path_prefix="crystall"
+        )
+
+    atexit.register(_dump_duecredit)
+    _DUECREDIT_COLLECTOR = collector
+    return collector
 
 
 _OBJECTIVES_JSON_FILENAME = "objectives.json"
@@ -443,6 +602,7 @@ class BaseCalculator:
     def __init__(self, save_artifacts: bool = True, **kwargs: Any) -> None:
         """Initialize base calculator."""
         self.save_artifacts = save_artifacts
+        _ensure_duecredit()
 
     # ── Micro-env path helpers ──────────────────────────────────────────────
 
@@ -526,11 +686,15 @@ class BaseCalculator:
 
     def _cite_at_runtime(self, requested_codes: Sequence[str] | None = None) -> None:
         """Emit backend citations for requested objectives."""
+        from duecredit import BibTeX, Doi
+
+        collector = _ensure_duecredit()
+        citations = _load_backend_citations()
 
         def _cite_backends(b: set[str]) -> None:
             """Register citations for a set of backends."""
             for backend in sorted(b):
-                payload = _BACKEND_CITATIONS.get(backend)
+                payload = citations.get(backend)
                 if not payload:
                     continue
                 entry_type = payload.get("entry_type")
@@ -538,7 +702,7 @@ class BaseCalculator:
                 if not entry_type or not entry:
                     continue
                 citation = BibTeX(entry) if entry_type == "bibtex" else Doi(entry)
-                due.cite(
+                collector.cite(
                     citation,
                     description=payload.get("description", ""),
                     path=payload.get("path", f"crystall.backends.{backend}"),
@@ -892,7 +1056,7 @@ class BaseCalculator:
 
         The host converts any input file whose detected crystALL format
         differs from this value to POSCAR before staging it for the worker.
-        The return value must be a key in ``crystall.prototypes._STRUCTURE_FORMATS``
+        The return value must be a key in ``crystall.calculators._STRUCTURE_FORMATS``
         or the sentinel ``"*"`` (accepts all formats; no conversion).
 
         Default is ``"poscar"``: the worker always receives a POSCAR regardless
@@ -1167,7 +1331,6 @@ class BaseCalculator:
         fmax = kwargs.pop("fmax", 0.05)
         file_format = kwargs.pop("file_format", None)
 
-        from crystall.prototypes import _read_structure_format, _STRUCTURE_FORMATS
         import shutil
 
         file_formats_map = {}
@@ -1590,6 +1753,20 @@ class BaseCalculator:
             return None
 
 
-# ── Adapter re-exports ───────────────────────────────────────────────────────
+# ── Lazy Adapter Re-exports (PEP 562) ────────────────────────────────────────
 
-from crystall.adapters import *  # noqa: E402, F401, F403  # Registers all adapters into BaseCalculator; star-import is intentional.
+
+def __getattr__(name: str) -> Any:
+    import crystall.adapters as _adapters
+
+    if name in _adapters.__all__:
+        value = getattr(_adapters, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    import crystall.adapters as _adapters
+
+    return sorted(set(globals()) | set(_adapters.__all__))

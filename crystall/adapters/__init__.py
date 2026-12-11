@@ -1,25 +1,37 @@
 """crystall.adapters — Individual calculator adapter implementations.
 
-All public adapter classes are re-exported here so that downstream code can use
-either the canonical ``from crystall.calculators import AlignnAdapter`` path
-(via re-export in ``calculators.py``) or access adapters directly::
+All public adapter classes are lazily re-exported here (PEP 562) so downstream
+code only imports the adapter module it actually touches::
 
+    from crystall.adapters import MLIPAdapter
+    from crystall.calculators import AlignnAdapter
     from crystall.adapters.alignn import AlignnAdapter
 """
 
-from crystall.adapters.alignn import AlignnAdapter
-from crystall.adapters.deepaw import DeePAWAdapter
-from crystall.adapters.matgl import MatGLAdapter
-from crystall.adapters.mlips import MLIPAdapter, discover_mlip_adapters
-from crystall.adapters.phonax import PhonaxAdapter
-from crystall.adapters.upetdos import UPETDosAdapter
+import importlib
+from typing import Any
 
-__all__ = [
-    "AlignnAdapter",
-    "DeePAWAdapter",
-    "MatGLAdapter",
-    "MLIPAdapter",
-    "PhonaxAdapter",
-    "UPETDosAdapter",
-    "discover_mlip_adapters",
-]
+_LAZY_ADAPTERS: dict[str, tuple[str, str]] = {
+    "AlignnAdapter": ("crystall.adapters.alignn", "AlignnAdapter"),
+    "DeePAWAdapter": ("crystall.adapters.deepaw", "DeePAWAdapter"),
+    "MatGLAdapter": ("crystall.adapters.matgl", "MatGLAdapter"),
+    "MLIPAdapter": ("crystall.adapters.mlips", "MLIPAdapter"),
+    "PhonaxAdapter": ("crystall.adapters.phonax", "PhonaxAdapter"),
+    "UPETDosAdapter": ("crystall.adapters.upetdos", "UPETDosAdapter"),
+    "discover_mlip_adapters": ("crystall.adapters.mlips", "discover_mlip_adapters"),
+}
+
+__all__ = list(_LAZY_ADAPTERS)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_ADAPTERS:
+        module_name, attr_name = _LAZY_ADAPTERS[name]
+        value = getattr(importlib.import_module(module_name), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

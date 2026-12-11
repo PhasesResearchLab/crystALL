@@ -2150,36 +2150,14 @@ class CrystALLSearch:
             iplot(figure, filename=file_name)
 
 
-# ── Package Metadata ──────────────────────────────────────────────────────────
-try:
-    import importlib.metadata
-
-    try:
-        _meta = importlib.metadata.metadata("crystall-search")
-    except importlib.metadata.PackageNotFoundError:
-        _meta = importlib.metadata.metadata("crystall")
-    _urls = {
-        k.strip().lower(): v.strip()
-        for k, v in (
-            u.split(", ", 1) for u in _meta.get_all("Project-URL", []) if ", " in u
-        )
-    }
-    __name__ = _meta.get("Name")
-    __version__ = _meta.get("Version")
-    __release__ = _urls.get("release")
-    __authors__ = _meta.get("Author") or ", ".join(
-        re.sub(r"\s*<.*?>", "", a) for a in _meta.get_all("Author-email", [])
-    )
-    __doc__ = _urls.get("documentation")
-    __rep__ = _urls.get("repository")
-    __doi__ = _urls.get("doi")
-except importlib.metadata.PackageNotFoundError:
-    __name__ = "crystall"
-    __version__ = "X.X.X"
-    __release__ = "YYYY-MM"
-    __authors__ = "Ricardo Amaral, Adam Krajewski, Jonathan Siegel"
-    __doc__ = "crystALL.mpdd.org"
-    __rep__ = "github.com/PhasesResearchLab/crystALL"
-    __doi__ = "doi.org/10.xxxx/xxxxx"
-
-__bibtex__ = "@software{amaral-krajewski2026crystall, title={crystALL: A data-driven materials discovery platform}, author={{Amaral, R.} and {Krajewski, A. M.}}, journal={npj Computational Materials}, volume={X}, number={1}, pages={1-10}, year={2026}, publisher={Nature Publishing Group}, doi={10.xxxx.xxxxx-xxxx}}"
+# ── Package Metadata (re-exported from crystall) ─────────────────────────────
+from crystall import (
+    _DOC_URL as __doc__,
+    _PACKAGE_NAME as __name__,
+    __authors__,
+    __bibtex__,
+    __doi__,
+    __release__,
+    __rep__,
+    __version__,
+)

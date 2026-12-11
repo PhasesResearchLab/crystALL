@@ -29,10 +29,12 @@ from crystall.calculators import (
     BaseCalculator,
     Objective,
     ObjectiveRegistry,
+    _STRUCTURE_FORMATS,
+    _is_done,
     _load_objectives_json,
     _objectives_json_key,
+    _read_structure_format,
     _upsert_objectives_json,
-    _is_done,
 )
 
 _STRUCTURE_MARKER_KEY = "__crystall_pymatgen_structure__"
@@ -59,8 +61,6 @@ def _sanitize_model_code(name: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9]", "_", name).upper().strip("_")
     return re.sub(r"_+", "_", sanitized)
 
-
-from crystall.prototypes import _STRUCTURE_FORMATS, _read_structure_format
 
 # ── Configuration Helpers ─────────────────────────────────────────────────────
 

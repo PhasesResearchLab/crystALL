@@ -26,32 +26,12 @@ from pymongo.database import Database
 from pymatgen.core import Structure, Composition, Element
 from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
 
-from crystall.utils.fields import _suggest_field_typos, _warn_unrecognized_fields
-
-# ── Format Detection ──────────────────────────────────────────────────────────
-
-_STRUCTURE_FORMATS: dict[str, list[str]] = {
-    # key   = structure file format
-    # value = [*accepted_extensions]; value[0] is the extension crystALL uses when writing.
-    # Every format must be supported by both pymatgen (Structure.from_file) and
-    # ASE (ase.io.read).
-    "poscar": ["vasp", "poscar", "contcar"],
-    "cif": ["cif", "mcif"],
-    "xyz": ["xyz"],
-    "json": ["json"],
-    "xsf": ["xsf"],
-    "cssr": ["cssr"],
-    "res": ["res"],
-    "pwmat": ["pwmat"],
-}
-
-_STRUCTURE_EXTENSIONS = frozenset(
-    f".{ext}" for exts in _STRUCTURE_FORMATS.values() for ext in exts
+from crystall.calculators import (
+    _STRUCTURE_EXTENSIONS,
+    _STRUCTURE_FORMATS,
+    _read_structure_format,
 )
-"""Filename extensions accepted as crystal-structure inputs, derived from
-`_STRUCTURE_FORMATS`. Used to whitelist files when iterating a prototype
-directory, so metadata and other non-structure files are skipped automatically.
-"""
+from crystall.utils.fields import _suggest_field_typos, _warn_unrecognized_fields
 
 
 def _query_tag(
@@ -207,35 +187,6 @@ def _aggregate_pipeline(
             t.join(timeout=2)
 
     return result
-
-
-def _read_structure_format(
-    filepath: Union[str, os.PathLike], file_format: str | None = None
-) -> Tuple[str, str] | None:
-    """Determine structure format, preferring file_format override if provided.
-
-    Args:
-        filepath: Path to the structure file.
-        file_format: Optional file format override.
-
-    Returns:
-        A tuple of (pymatgen_format, write_extension) or None if the format is not recognized.
-    """
-    if file_format:
-        alias = file_format.lower().lstrip(".")
-    else:
-        import pathlib
-
-        path = pathlib.Path(filepath)
-        alias = path.suffix.lower().lstrip(".")
-        if not alias:
-            return None
-
-    for fmt, aliases in _STRUCTURE_FORMATS.items():
-        if alias in aliases:
-            return fmt, f".{aliases[0]}"
-
-    return None
 
 
 def _write_structure_format(

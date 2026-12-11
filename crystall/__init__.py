@@ -1,129 +1,73 @@
-from crystall.core import *
-from collections import defaultdict
-from duecredit import BibTeX, due
-from duecredit.io import TextOutput, get_text_rendering
-from duecredit.collector import CollectorSummary
-import os
-import sys
-from colorama import Back, Fore, Style
+"""crystALL — Top-level package metadata and lazy public exports (PEP 562)."""
 
-# ── DueCredit output formatter ───────────────────────────────────────────────
-_DUECREDIT_PREFIX = (
-    "\n[DueCredit-Report] If you use crystALL in your research, please do the due:"
-)
+import importlib
+import importlib.metadata
+import re
+from typing import Any
 
-
-class DuecreditTextOutput(TextOutput):
-    """TextOutput variant that emits only the References section."""
-
-    def dump(
-        self, tags: list[str] | None = None, path_prefix: str | None = None
-    ) -> None:
-        """Dump the collated citations using the custom layout.
-
-        Args:
-            tags: Optional list of tags to filter citations.
-            path_prefix: Optional module/package path prefix to filter.
-        """
-        packages, modules, objects = self._get_collated_citations(tags)
-        pmo = {**packages, **modules, **objects}
-        if path_prefix is not None:
-            pmo = {
-                path: citations
-                for path, citations in pmo.items()
-                if path == path_prefix or path.startswith(path_prefix + ".")
-            }
-        if not pmo:
-            return
-
-        self.fd.write(_DUECREDIT_PREFIX)
-        printed_keys = []
-        for path in sorted(pmo):
-            for cit in pmo[path]:
-                ek = cit.entry.key
-                if ek in printed_keys:
-                    continue
-                if path == "crystall":
-                    label = "crystALL:software"
-                else:
-                    label = (
-                        path.split(".")[-1] + ":method"
-                        if path.startswith("crystall.")
-                        else path
-                    )
-                rendered = get_text_rendering(cit.entry, style=self.style).strip()
-                doi = self._extract_doi(cit)
-                doi_text = f" DOI: {doi}" if doi else ""
-                self.fd.write(f"\n\n • {rendered}{doi_text} [{label}]")
-                printed_keys.append(ek)
-        self.fd.write("\n")
-
-    def _extract_doi(self, cit) -> str | None:
-        """Extract the DOI from a citation entry's raw BibTeX entry.
-
-        Args:
-            cit: The citation object.
-
-        Returns:
-            The extracted DOI string if found, otherwise None.
-        """
-        entry = cit.entry
-        if hasattr(entry, "_rawentry") and isinstance(entry._rawentry, str):
-            raw = entry._rawentry
-            import re
-
-            doi_match = re.search(r"doi=\{([^}]+)\}", raw, re.IGNORECASE | re.DOTALL)
-            if doi_match:
-                return doi_match.group(1).strip()
-        return None
-
-
-# ── DueCredit output configuration ───────────────────────────────────────────
-def _configure_duecredit_output() -> None:
-    """Patch DueSwitch.dump to emit only the crystALL references block.
-
-    Called once at package import. Replaces the verbose default DueCredit
-    report with :class:`DuecreditTextOutput`, which prints only the
-    ``References`` section prefixed by the crystALL courtesy banner.
-    """
-    os.environ.setdefault("DUECREDIT_OUTPUTS", "stdout")
-    os.environ.setdefault("DUECREDIT_STYLE", "harvard-cite-them-right")
-
-    def _patched_dump(self, **kwargs):
-        collector = self._DueSwitch__collectors[True]
-        print(f"{Back.WHITE}{Fore.BLACK}")
-        output = DuecreditTextOutput(fd=sys.stdout, collector=collector)
-        output.dump(path_prefix="crystall")
-        print(f"{Style.RESET_ALL}")
-
-    due.__class__.dump = _patched_dump
-    due.activate(True)
-
-
-# ── Package-level citation ────────────────────────────────────────────────────
-def _cite_crystall_package() -> None:
-    """Emit the crystALL package-level DueCredit citation.
-
-    Uses the DOI declared in pyproject.toml and exposed as ``__doi__``
-    by ``crystall.core``. Called once at package import so the citation
-    is registered regardless of which sub-module the user accesses.
-    """
-    from crystall.core import __bibtex__
-
-    # duecredit does not support @software yet, so we patch it to @misc
-    patched_bibtex = __bibtex__.replace("@software", "@misc", 1)
-
-    due.cite(
-        BibTeX(patched_bibtex),
-        description=(
-            "crystALL: Data-driven candidate structure ensemble generation "
-            "beyond the convex hull"
-        ),
-        path="crystall",
-        tags=["reference-implementation"],
-        cite_module=False,
+# ── Package Metadata ──────────────────────────────────────────────────────────
+try:
+    try:
+        _meta = importlib.metadata.metadata("crystall-search")
+    except importlib.metadata.PackageNotFoundError:
+        _meta = importlib.metadata.metadata("crystall")
+    _urls = {
+        k.strip().lower(): v.strip()
+        for k, v in (
+            u.split(", ", 1) for u in _meta.get_all("Project-URL", []) if ", " in u
+        )
+    }
+    _PACKAGE_NAME = _meta.get("Name")
+    __version__ = _meta.get("Version")
+    __release__ = _urls.get("release")
+    __authors__ = _meta.get("Author") or ", ".join(
+        re.sub(r"\s*<.*?>", "", a) for a in _meta.get_all("Author-email", [])
     )
+    _DOC_URL = _urls.get("documentation")
+    __rep__ = _urls.get("repository")
+    __doi__ = _urls.get("doi")
+except importlib.metadata.PackageNotFoundError:
+    _PACKAGE_NAME = "crystall"
+    __version__ = "X.X.X"
+    __release__ = "YYYY-MM"
+    __authors__ = "Ricardo Amaral, Adam Krajewski, Jonathan Siegel"
+    _DOC_URL = "crystALL.mpdd.org"
+    __rep__ = "github.com/PhasesResearchLab/crystALL"
+    __doi__ = "doi.org/10.xxxx/xxxxx"
+
+__bibtex__ = "@software{amaral-krajewski2026crystall, title={crystALL: A data-driven materials discovery platform}, author={{Amaral, R.} and {Krajewski, A. M.}}, journal={npj Computational Materials}, volume={X}, number={1}, pages={1-10}, year={2026}, publisher={Nature Publishing Group}, doi={10.xxxx.xxxxx-xxxx}}"
+
+# ── PEP 562 Lazy Public Exports ───────────────────────────────────────────────
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CrystALLSearch": ("crystall.core", "CrystALLSearch"),
+    "MLIPAdapter": ("crystall.adapters.mlips", "MLIPAdapter"),
+    "ObjectiveRegistry": ("crystall.calculators", "ObjectiveRegistry"),
+    "load_adapters": ("crystall.calculators", "load_adapters"),
+    "run_local": ("crystall.prototypes", "run_local"),
+    "run_MPDD": ("crystall.prototypes", "run_MPDD"),
+    "run_MPDD_devs": ("crystall.prototypes", "run_MPDD_devs"),
+    "run_optimade": ("crystall.prototypes", "run_optimade"),
+}
+
+__all__ = [
+    *_LAZY_EXPORTS,
+    "__version__",
+    "__release__",
+    "__authors__",
+    "__rep__",
+    "__doi__",
+    "__bibtex__",
+]
 
 
-_configure_duecredit_output()
-_cite_crystall_package()
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        value = getattr(importlib.import_module(module_name), attr_name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module 'crystall' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
