@@ -178,9 +178,9 @@ class TestCLIAndLazyImports(unittest.TestCase):
                     [
                         tmpdir,
                         "--model",
-                        "Eqnorm",
-                        "--custom-model-variant",
-                        "custom-variant",
+                        "MACE",
+                        "--custom-head",
+                        "mp_pbe",
                         "--batch",
                         "4",
                         "--results-dir",
@@ -189,10 +189,10 @@ class TestCLIAndLazyImports(unittest.TestCase):
                 )
 
             mock_dir_cls.assert_called_once_with(
-                model_name="Eqnorm",
+                model_name="MACE",
                 device="cpu",
                 static=None,
-                custom={"model_variant": "custom-variant"},
+                custom={"head": "mp_pbe"},
                 dispersion=None,
                 dispersion_damping=None,
                 dispersion_xc="pbe",
@@ -203,6 +203,29 @@ class TestCLIAndLazyImports(unittest.TestCase):
             self.assertNotIn("mode", dir_kwargs)
             self.assertEqual(dir_kwargs["batch"], 4)
             self.assertEqual(dir_kwargs["results_dir"], out_dir)
+
+            # Underscore custom keys in mlips.json map cleanly to dashed --custom-* flags
+            fake_cfg = {"MockMLIP": {"custom": {"model_variant": "default"}}}
+            mock_u_adapter = MagicMock()
+            with (
+                patch("crystall.cli._load_mlips_json", return_value=fake_cfg),
+                patch(
+                    "crystall.adapters.mlips.MLIPAdapter", return_value=mock_u_adapter
+                ) as mock_u_cls,
+            ):
+                mlipadapter(
+                    [
+                        poscar,
+                        "--model",
+                        "MockMLIP",
+                        "--custom-model-variant",
+                        "custom-variant",
+                    ]
+                )
+            self.assertEqual(
+                mock_u_cls.call_args.kwargs["custom"],
+                {"model_variant": "custom-variant"},
+            )
 
 
 if __name__ == "__main__":
