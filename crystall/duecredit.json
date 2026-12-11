@@ -178,5 +178,15 @@
             "reference-implementation"
         ],
         "cite_module": false
+    },
+    "torch-dftd": {
+        "entry_type": "bibtex",
+        "entry": "@article{takamoto2022pfp, title={Towards universal neural network potential for material discovery applicable to arbitrary combination of 45 elements}, author={Takamoto, So and Shinagawa, Chikashi and Motoki, Daisuke and Nakago, Kosuke and Li, Wenwen and Kurata, Iori and Watanabe, Taku and Yayama, Yoshihiro and Iriguchi, Hiroki and Asano, Yusuke and Onodera, Tasuku and Ishii, Takafumi and Kudo, Takao and Ono, Hideki and Sawada, Ryohto and Ishitani, Ryuichiro and Ong, Marc and Yamaguchi, Taiki and Kataoka, Toshiki and Hayashi, Akihide and Charoenphakdee, Nontawat and Ibuka, Takeshi}, journal={Nature Communications}, volume={13}, number={1}, pages={2991}, year={2022}, publisher={Nature Publishing Group}, doi={10.1038/s41467-022-30687-9}}",
+        "description": "torch-dftd: PyTorch implementation of DFT-D2 and DFT-D3 dispersion corrections",
+        "path": "crystall.backends.torch-dftd",
+        "tags": [
+            "reference-implementation"
+        ],
+        "cite_module": false
     }
 }

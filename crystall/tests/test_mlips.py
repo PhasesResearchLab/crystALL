@@ -535,3 +535,88 @@ def test_crystall_search_get_calculator_objectives_with_flat_json_keys(tmp_path)
         dw_cached.assert_not_called()
 
     assert cas.prototypes[0]["MACE_RELAX_E"] == -4.25
+
+
+def test_mlipadapter_dispersion_config_naming_and_worker_contract():
+    """Dispersion isolates objective/ref keys, shares micro-env, and wires SumCalculator + TorchDFTD3Calculator."""
+    import warnings
+
+    base = MLIPAdapter("ORB")
+    d3 = MLIPAdapter("ORB", dispersion="d3")
+    d2 = MLIPAdapter("ORB", dispersion="d2", dispersion_xc="pbesol", dispersion_cutoff=15.0)
+
+    # Same underlying micro-env path
+    assert d3._env_path() == base._env_path()
+    assert d2._env_path() == base._env_path()
+
+    # Isolated objective codes, output labels, and matbench cache keys
+    assert "ORB_D3_BJ_RELAX_E" in d3.objectives.codes()
+    assert d3._output_label == "ORB-D3-BJ"
+    assert d3._ref_cache_key == "ORB_D3_BJ_PBE"
+    assert "ORB_D2_RELAX_EF" in d2.objectives.codes()
+    assert d2._output_label == "ORB-D2"
+    assert d2._ref_cache_key == "ORB_D2_PBESOL_C15"
+
+    # Layer 2 adds torch-dftd only when dispersion is active
+    assert "torch-dftd>=0.5.0" not in base._layer2_dependencies()
+    assert "torch-dftd>=0.5.0" in d3._layer2_dependencies()
+
+    # Worker request extras and embedded worker code
+    extras = d3._request_extras()
+    assert extras["dispersion"] == {
+        "method": "d3",
+        "damping": "bj",
+        "xc": "pbe",
+        "cutoff": None,
+        "device": "cpu",
+    }
+    worker_script = d3._run_code()
+    assert "SumCalculator([calc, d_calc])" in worker_script
+    assert "TorchDFTD3Calculator(" in worker_script
+    assert "40.0 * Bohr" in worker_script
+    assert "atoms.get_forces()" in worker_script
+    assert "atoms.get_stress(voigt=True)" in worker_script
+
+    # No double-counting warning on ORB-D3
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        MLIPAdapter("ORB-D3", dispersion="d3")
+    assert not caught
+
+    # Invalid dispersion / damping raises ValueError
+    try:
+        MLIPAdapter("ORB", dispersion="d2", dispersion_damping="bj")
+        assert False, "Expected ValueError for D2 with bj damping"
+    except ValueError:
+        pass
+
+
+def test_mlipadapter_dispersion_conditional_duecredit_and_existing_env_install():
+    """torch-dftd citation (without Grimme) triggers only when dispersion is active; missing pkg auto-installs."""
+    import crystall.calculators as calc_mod
+
+    base = MLIPAdapter("ORB")
+    d3 = MLIPAdapter("ORB", dispersion="d3")
+
+    collector = calc_mod._ensure_duecredit()
+    before_paths = {path for (path, _) in collector.citations}
+    assert "crystall.backends.torch-dftd" not in before_paths
+
+    base._cite_at_runtime()
+    after_base_paths = {path for (path, _) in collector.citations}
+    assert "crystall.backends.ORB" in after_base_paths
+    assert "crystall.backends.torch-dftd" not in after_base_paths
+
+    d3._cite_at_runtime()
+    after_d3_paths = {path for (path, _) in collector.citations}
+    assert "crystall.backends.torch-dftd" in after_d3_paths
+    assert not any("grimme" in str(k).lower() for k in collector.citations)
+
+    # Pre-existing micro-env missing torch_dftd triggers uv pip install
+    d3.is_env_ready = MagicMock(return_value=True)
+    probe_fail = MagicMock(returncode=1)
+    install_ok = MagicMock(returncode=0)
+    with patch("subprocess.run", side_effect=[probe_fail, install_ok]) as mock_sp:
+        d3._helper_ensure_dispersion_installed()
+    assert mock_sp.call_count == 2
+    assert "torch-dftd>=0.5.0" in mock_sp.call_args_list[1].args[0]

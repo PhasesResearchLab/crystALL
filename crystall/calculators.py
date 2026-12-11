@@ -711,7 +711,9 @@ class BaseCalculator:
                 )
 
         codes = list(requested_codes) if requested_codes is not None else None
-        backends = self.objectives.resolve_backends(codes)
+        backends = self.objectives.resolve_backends(codes) | set(
+            getattr(self, "_extra_citation_backends", ())
+        )
         _cite_backends(backends)
 
     # ── Section banners ──────────────────────────────────────────────────────

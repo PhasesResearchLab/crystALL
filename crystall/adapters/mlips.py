@@ -38,6 +38,7 @@ from crystall.calculators import (
 )
 
 _STRUCTURE_MARKER_KEY = "__crystall_pymatgen_structure__"
+_VALID_D3_DAMPINGS = ("bj", "zero", "bjm", "zerom")
 
 # Matches "${VAR_NAME}" optionally followed by whitespace and a guidance message.
 # Used in mlips.json custom values to indicate env-var resolution.
@@ -143,6 +144,10 @@ class MLIPAdapter(BaseCalculator):
         device: str | None = None,
         static: List[BaseCalculator] | None = None,
         custom: Dict[str, Any] | None = None,
+        dispersion: Literal["d2", "d3"] | str | None = None,
+        dispersion_damping: str | None = None,
+        dispersion_xc: str = "pbe",
+        dispersion_cutoff: float | None = None,
         **kwargs,
     ):
         """Initialize the MLIPAdapter instance.
@@ -152,10 +157,17 @@ class MLIPAdapter(BaseCalculator):
             device: Optional hardware device target ('cpu', 'cuda').
             static: Optional list of static adapters to pipe onto relaxed structures.
             custom: Optional dictionary of custom config overrides.
+            dispersion: Optional dispersion correction via ``torch-dftd`` ('d2' or 'd3').
+            dispersion_damping: Optional damping scheme when ``dispersion`` is active
+                (defaults to 'bj' for 'd3' and 'zero' for 'd2').
+            dispersion_xc: Exchange-correlation functional matching the MLIP reference
+                functional when ``dispersion`` is active (default: 'pbe').
+            dispersion_cutoff: Optional dispersion pairwise cutoff in Angstrom when
+                ``dispersion`` is active (defaults to ``40 * Bohr`` ~ 21.17 A).
             **kwargs: Additional parameters forwarded to the base class.
 
         Raises:
-            ValueError: If model_name is not configured in mlips.json.
+            ValueError: If model_name or dispersion configuration is invalid.
         """
         super().__init__(**kwargs)
         config = _load_mlips_config()
@@ -169,48 +181,121 @@ class MLIPAdapter(BaseCalculator):
         self._static_adapters: List[BaseCalculator] = []
         self._custom_overrides: Dict[str, Any] = custom or {}
 
+        if dispersion is not None:
+            disp = str(dispersion).strip().lower()
+            if disp not in ("d2", "d3"):
+                raise ValueError(
+                    f"Unsupported dispersion '{dispersion}'. Expected 'd2', 'd3', or None."
+                )
+            if disp == "d2":
+                damping = (
+                    "zero"
+                    if dispersion_damping is None
+                    else str(dispersion_damping).strip().lower()
+                )
+                if damping != "zero":
+                    raise ValueError(
+                        f"DFT-D2 only supports damping='zero', got '{dispersion_damping}'."
+                    )
+                code_suffix = "D2"
+                label_suffix = "-D2"
+            else:
+                damping = (
+                    "bj"
+                    if dispersion_damping is None
+                    else str(dispersion_damping).strip().lower()
+                )
+                if damping not in _VALID_D3_DAMPINGS:
+                    raise ValueError(
+                        f"Unsupported DFT-D3 damping '{dispersion_damping}'. "
+                        f"Supported: {list(_VALID_D3_DAMPINGS)}."
+                    )
+                code_suffix = f"D3_{damping.upper()}"
+                label_suffix = f"-D3-{damping.upper()}"
+
+            xc = str(dispersion_xc).strip().lower()
+            if not xc:
+                raise ValueError(
+                    "dispersion_xc must be a non-empty functional name (e.g. 'pbe')."
+                )
+            cutoff_val: float | None = None
+            if dispersion_cutoff is not None:
+                cutoff_val = float(dispersion_cutoff)
+                if cutoff_val <= 0:
+                    raise ValueError(
+                        f"dispersion_cutoff must be positive (in A), got {dispersion_cutoff}."
+                    )
+
+            self._dispersion: str | None = disp
+            self._dispersion_damping: str | None = damping
+            self._dispersion_xc: str | None = xc
+            self._dispersion_cutoff: float | None = cutoff_val
+            self._extra_citation_backends: Tuple[str, ...] = ("torch-dftd",)
+        else:
+            self._dispersion = None
+            self._dispersion_damping = None
+            self._dispersion_xc = None
+            self._dispersion_cutoff = None
+            self._extra_citation_backends = ()
+            code_suffix = ""
+            label_suffix = ""
+
         self.name = model_name
-        self._model_code = _sanitize_model_code(model_name)
+        self._output_label = f"{model_name}{label_suffix}"
+        base_code = _sanitize_model_code(model_name)
+        self._model_code = f"{base_code}_{code_suffix}" if code_suffix else base_code
+        if self._dispersion is not None:
+            cutoff_tag = (
+                f"_C{self._dispersion_cutoff:g}"
+                if self._dispersion_cutoff is not None
+                else ""
+            )
+            self._ref_cache_key = _sanitize_model_code(
+                f"{self._model_code}_{self._dispersion_xc}{cutoff_tag}"
+            )
+        else:
+            self._ref_cache_key = self._model_code
+
         self._own_objectives = ObjectiveRegistry(
             [
                 Objective(
                     code=f"{self._model_code}_RELAX_E",
-                    description=f"{model_name} Relaxed Energy [eV/atom]",
+                    description=f"{self._output_label} Relaxed Energy [eV/atom]",
                     dispatch_key=(("model", "ase_relax"),),
                     backend=model_name,
                     kind="scalar",
                 ),
                 Objective(
                     code=f"{self._model_code}_RELAX_EF",
-                    description=f"{model_name} Relaxed Formation Energy [eV/atom]",
+                    description=f"{self._output_label} Relaxed Formation Energy [eV/atom]",
                     dispatch_key=(("model", "ase_relax"),),
                     backend=model_name,
                     kind="scalar",
                 ),
                 Objective(
                     code=f"{self._model_code}_RELAX_F",
-                    description=f"{model_name} Relaxed RMS Force [eV/A]",
+                    description=f"{self._output_label} Relaxed RMS Force [eV/A]",
                     dispatch_key=(("model", "ase_relax"),),
                     backend=model_name,
                     kind="scalar",
                 ),
                 Objective(
                     code=f"{self._model_code}_RELAX_STRESS",
-                    description=f"{model_name} Relaxed Von Mises Stress [GPa]",
+                    description=f"{self._output_label} Relaxed Von Mises Stress [GPa]",
                     dispatch_key=(("model", "ase_relax"),),
                     backend=model_name,
                     kind="scalar",
                 ),
                 Objective(
                     code=f"{self._model_code}_RELAX_VOL",
-                    description=f"{model_name} Relaxed Volume [A^3/atom]",
+                    description=f"{self._output_label} Relaxed Volume [A^3/atom]",
                     dispatch_key=(("model", "ase_relax"),),
                     backend=model_name,
                     kind="scalar",
                 ),
                 Objective(
                     code=f"{self._model_code}_RELAX_STRUCT",
-                    description=f"{model_name} Relaxed Structure",
+                    description=f"{self._output_label} Relaxed Structure",
                     dispatch_key=(("model", "ase_relax"),),
                     backend=model_name,
                     kind="artifact",
@@ -298,9 +383,16 @@ class MLIPAdapter(BaseCalculator):
             str: The formatted section content string.
         """
         device = self._device_override
+        disp_line = (
+            f"Dispersion: {Fore.MAGENTA}DFT-{self._dispersion.upper()} "
+            f"(damping={self._dispersion_damping}, xc={self._dispersion_xc}){Style.RESET_ALL}\n"
+            if self._dispersion is not None
+            else ""
+        )
         return (
             f"Model: {Fore.MAGENTA}{self._model_name}{Style.RESET_ALL}\n"
-            f"Device: {Fore.MAGENTA}{device}{Style.RESET_ALL}\n\n"
+            f"Device: {Fore.MAGENTA}{device}{Style.RESET_ALL}\n"
+            f"{disp_line}\n"
             f"Supported OS: {Fore.YELLOW}{self.supported_os}{Style.RESET_ALL}\n"
             f"Supported Devices: {Fore.YELLOW}{self.supported_devices}{Style.RESET_ALL}"
         )
@@ -406,7 +498,10 @@ class MLIPAdapter(BaseCalculator):
         torch_packages = self._config.get(
             "torch", ["torch==2.9.1", "torch-geometric==2.7.0"]
         )
-        return torch_packages + ["ase>=3.27.0", "setuptools"]
+        deps = torch_packages + ["ase>=3.27.0", "setuptools"]
+        if self._dispersion is not None:
+            deps.append("torch-dftd>=0.5.0")
+        return deps
 
     def _layer3_setup_commands(self) -> List[str]:
         """Return setup commands with config values and format variables substituted.
@@ -446,6 +541,36 @@ class MLIPAdapter(BaseCalculator):
             fmt[k] = self._resolve_env_value(k, str(v), self.name)
         return fmt
 
+    def _helper_ensure_dispersion_installed(self) -> None:
+        """Install ``torch-dftd`` into an already-ready micro-env if missing."""
+        import subprocess as sp
+
+        if self._dispersion is None or not self.is_env_ready():
+            return
+        micro_py = str(self._micro_python())
+        probe = sp.run(
+            [micro_py, "-c", "import torch_dftd"],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            return
+        print(f"[{self.name}] Installing torch-dftd into existing micro-environment...")
+        env = os.environ.copy()
+        env["UV_CACHE_DIR"] = str(self._env_root() / "uv_cache")
+        sp.run(
+            [
+                self._uv_bin(),
+                "pip",
+                "install",
+                "torch-dftd>=0.5.0",
+                "--python",
+                micro_py,
+            ],
+            env=env,
+            check=True,
+        )
+
     def _setup_preflight(self) -> None:
         """Extend base preflight checks with env-var validation and piped adapters setup.
 
@@ -459,6 +584,7 @@ class MLIPAdapter(BaseCalculator):
         """
         super()._setup_preflight()
         self._helper_build_format_vars()
+        self._helper_ensure_dispersion_installed()
 
         if self._static_adapters:
             print()
@@ -512,8 +638,8 @@ class MLIPAdapter(BaseCalculator):
         stem = os.path.splitext(os.path.basename(abs_path))[0] or os.path.basename(
             abs_path
         )
-        # Naming convention: {model_name}_{stem}{fmt_ext}  e.g. ORB_Fe2O3.vasp
-        output_stem_prefix = f"{self._model_name}_"
+        # Naming convention: {output_label}_{stem}{fmt_ext}  e.g. ORB_Fe2O3.vasp
+        output_stem_prefix = f"{self._output_label}_"
 
         self._current_output_dir = output_dir
         self._current_output_stem_prefix = output_stem_prefix
@@ -533,7 +659,7 @@ class MLIPAdapter(BaseCalculator):
         filename = os.path.basename(abs_path)
 
         if self._static_adapters:
-            saved_path = os.path.join(output_dir, f"{self._model_name}_{stem}{out_ext}")
+            saved_path = os.path.join(output_dir, f"{self._output_label}_{stem}{out_ext}")
             if os.path.isfile(saved_path):
                 parsed = self._run_static_pipe_single(saved_path, parsed)
                 _upsert_objectives_json(
@@ -565,6 +691,18 @@ class MLIPAdapter(BaseCalculator):
                     for line in self._config.get("calculator", [])
                 ],
                 "model_code": self._model_code,  # sanitized code prefix for full-key labelling
+                "ref_cache_key": self._ref_cache_key,
+                "dispersion": (
+                    {
+                        "method": self._dispersion,
+                        "damping": self._dispersion_damping,
+                        "xc": self._dispersion_xc,
+                        "cutoff": self._dispersion_cutoff,
+                        "device": self._device_override,
+                    }
+                    if self._dispersion is not None
+                    else None
+                ),
                 "traj_dir": getattr(self, "_current_output_dir", ""),
                 "traj_prefix": getattr(self, "_current_output_stem_prefix", ""),
                 "persist_traj": getattr(self, "_current_persist_traj", False),
@@ -682,7 +820,7 @@ class MLIPAdapter(BaseCalculator):
         input_dir_name = os.path.basename(abs_path)
         default_results_dir = os.path.join(
             os.path.dirname(abs_path),
-            f"{self._model_name}_{input_dir_name}",
+            f"{self._output_label}_{input_dir_name}",
         )
         results_dir = kwargs.pop("results_dir", default_results_dir)
 
@@ -922,6 +1060,7 @@ def main():
     file_paths = req["file_paths"]
     model_name = req["model_name"]
     model_code = req["model_code"]
+    ref_cache_key = req.get("ref_cache_key", model_code)
     spec = req.get("objective_spec", [])
     marker_keys = req.get("marker_keys", {})
     structure_marker_key = marker_keys.get("structure", STRUCTURE_MARKER_KEY)
@@ -987,6 +1126,32 @@ def main():
             f"a \\'calc\\' variable."
         )
     calc = local_ns["calc"]
+
+    # ── Optional DFT-D2 / DFT-D3 dispersion via torch-dftd ──────────
+    dispersion_cfg = req.get("dispersion")
+    if dispersion_cfg:
+        import torch
+        from ase.calculators.mixing import SumCalculator
+        from ase.units import Bohr
+        from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
+
+        disp_cutoff = dispersion_cfg.get("cutoff")
+        if disp_cutoff is None:
+            disp_cutoff = 40.0 * Bohr
+        disp_cutoff = float(disp_cutoff)
+        disp_device = dispersion_cfg.get("device", "cpu")
+        disp_dtype = torch.float32 if disp_device == "mps" else torch.float64
+        d_calc = TorchDFTD3Calculator(
+            xc=dispersion_cfg["xc"],
+            damping=dispersion_cfg["damping"],
+            old=(dispersion_cfg["method"] == "d2"),
+            device=disp_device,
+            cutoff=disp_cutoff,
+            cnthr=min(40.0 * Bohr, disp_cutoff),
+            dtype=disp_dtype,
+            cutoff_smoothing="poly",
+        )
+        calc = SumCalculator([calc, d_calc])
 
     # ── Import ASE components ───────────────────────────────────────
     from ase.io import read, write
@@ -1113,7 +1278,7 @@ def main():
         if code_relax_ef in requested_codes:
             try:
                 energy = atoms.get_potential_energy()
-                ref = _get_reference_energy(atoms, model_code, matbench_path, calc)
+                ref = _get_reference_energy(atoms, ref_cache_key, matbench_path, calc)
                 if ref is not None:
                     props[code_relax_ef] = to_float_4(energy / n_atoms - ref)
             except Exception:
@@ -1122,7 +1287,7 @@ def main():
         # RMS force
         if code_relax_f in requested_codes:
             try:
-                forces = atoms.calc.results.get("forces")
+                forces = atoms.get_forces()
                 if forces is not None:
                     f_arr = np.array(forces, dtype=float)
                     rms = float(np.sqrt(np.mean(f_arr ** 2)))
@@ -1133,7 +1298,7 @@ def main():
         # Von Mises stress (ASE Voigt order: xx, yy, zz, yz, xz, xy)
         if code_relax_stress in requested_codes:
             try:
-                stress = atoms.calc.results.get("stress")
+                stress = atoms.get_stress(voigt=True)
                 if stress is not None:
                     s = np.array(stress, dtype=float)
                     if s.shape == (6,):
