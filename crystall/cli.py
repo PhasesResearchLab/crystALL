@@ -41,7 +41,10 @@ def _resolve_static_adapters(
         elif key in _STATIC_FALLBACK_MAP:
             cls = getattr(adapters_pkg, _STATIC_FALLBACK_MAP[key])
         else:
-            available = sorted({ep.name for ep in ep_map.values()} | {"ALIGNN", "DeePAW", "MatGL", "Phonax", "UPET-DOS"})
+            available = sorted(
+                {ep.name for ep in ep_map.values()}
+                | {"ALIGNN", "DeePAW", "MatGL", "Phonax", "UPET-DOS"}
+            )
             parser.error(
                 f"Unknown static adapter '{raw_name}'. Available: {', '.join(available)}"
             )
@@ -54,93 +57,186 @@ def _build_mlipadapter_parser(
 ) -> tuple[argparse.ArgumentParser, list[str]]:
     parser = argparse.ArgumentParser(
         prog="mlipadapter",
-        description="Run crystALL MLIPAdapter relaxation on a structure file or directory.",
+        description=(
+            "Run crystALL MLIPAdapter structure relaxation on a single file or "
+            "a directory of structure files."
+        ),
     )
     parser.add_argument(
         "path",
         nargs="?",
-        help="Path to a structure file or a directory of structure files",
+        help=(
+            "Path to a structure file or a directory of structure files "
+            "(e.g., 0-Si2.vasp, ./POSCAR, ./candidates/)"
+        ),
     )
     parser.add_argument(
         "--model",
         type=str,
         default="CHGNet",
-        help="MLIP model name from mlips.json (default: CHGNet)",
+        help=(
+            "MLIP model name defined in mlips.json "
+            "(default: CHGNet; e.g., ORB, MACE, SevenNet, UMA)"
+        ),
     )
     parser.add_argument(
         "--device",
         type=str,
         default="cpu",
-        help="Device backend to use, e.g. cpu or cuda (default: cpu)",
+        help="Hardware backend for inference (default: cpu; e.g., cpu, cuda)",
     )
     parser.add_argument(
         "--isif",
         type=int,
         default=8,
-        help="ISIF relaxation flag: -1, 2, 3, 4, 5, 6, 7, or 8 (default: 8)",
+        help=(
+            "VASP-style ISIF relaxation mode (default: 8; e.g., -1 static, "
+            "2 ions only, 3 ions+cell+volume, 8 ions+volume)"
+        ),
     )
     parser.add_argument(
         "--optimizer",
         type=str,
         default="FIRE",
-        help="ASE optimizer name: FIRE or LBFGS (default: FIRE)",
+        help="ASE geometry optimizer algorithm (default: FIRE; e.g., FIRE, LBFGS)",
     )
     parser.add_argument(
         "--fmax",
         type=float,
         default=0.05,
-        help="Force convergence threshold in eV/A (default: 0.05)",
+        help=(
+            "Maximum atomic force convergence threshold in eV/A "
+            "(default: 0.05; e.g., 0.05, 0.01)"
+        ),
     )
     parser.add_argument(
         "--objectives",
         nargs="+",
         default=None,
         metavar="CODE",
-        help="Optional subset of objective codes to compute (default: all)",
+        help=(
+            "Subset of objective codes to compute instead of all adapter objectives "
+            "(default: all; e.g., ORB_RELAX_E ORB_RELAX_EF)"
+        ),
     )
     parser.add_argument(
         "--persist-traj",
         action="store_true",
         default=False,
-        help="Persist ASE .traj files after relaxation (default: False)",
+        help=(
+            "Keep intermediate ASE .traj relaxation trajectory files on disk "
+            "(default: False)"
+        ),
     )
     parser.add_argument(
         "--file-format",
         type=str,
         default=None,
-        help="Optional input structure format override, e.g. poscar, cif, xyz",
+        help=(
+            "Explicit input structure format override when extension is non-standard "
+            "(default: auto-detect; e.g., poscar, cif, xyz)"
+        ),
     )
     parser.add_argument(
         "--batch",
         type=int,
         default=None,
-        help="Optional batch chunk size when processing a directory",
+        help=(
+            "Number of structures per worker chunk in directory mode "
+            "(default: all pending files in one batch; e.g., 50, 100)"
+        ),
     )
     parser.add_argument(
         "--results-dir",
         type=str,
         default=None,
-        help="Optional output directory for relaxed structures in directory mode",
+        help=(
+            "Explicit output directory for relaxed structures in directory mode "
+            "(default: sibling '<model>_<input_dir>'; e.g., ./relaxed_out)"
+        ),
     )
     parser.add_argument(
         "--static",
         nargs="+",
         default=None,
         metavar="ADAPTER",
-        help="Optional static adapters to pipe onto relaxed structures (e.g. MatGL ALIGNN)",
+        help=(
+            "Static property adapters to pipe onto relaxed structures "
+            "(default: None; e.g., MatGL ALIGNN Phonax)"
+        ),
     )
     parser.add_argument(
         "--save-artifacts",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Save/include artifact objectives (default: True)",
+        help=(
+            "Include/persist non-scalar artifact objectives such as relaxed structures "
+            "(default: True; pass --no-save-artifacts to disable)"
+        ),
     )
     parser.add_argument(
         "--list",
         "--list-models",
         action="store_true",
         dest="list_models",
-        help="List available MLIP models, supported OS/devices, and --custom-<key> defaults",
+        help=(
+            "List all configured MLIP models, supported OS/devices, and "
+            "default --custom-<key> settings, then exit"
+        ),
+    )
+
+    disp_group = parser.add_argument_group(
+        "Dispersion corrections (torch-dftd)",
+        (
+            "Optional DFT-D2 / DFT-D3 van der Waals corrections summed onto the MLIP "
+            "calculator via ASE SumCalculator + torch-dftd. All --dispersion-* sub-flags "
+            "are only active when --dispersion is set (ignored when --dispersion is None). "
+            "Important: (1) avoid double-counting dispersion on MLIPs that already "
+            "include dispersion corrections (e.g., ORB-D3 or MBD-corrected models); "
+            "(2) --dispersion-xc must match the reference DFT functional of the selected "
+            "MLIP model (e.g., 'pbe' for MPtrj/OMat24-trained potentials)."
+        ),
+    )
+    disp_group.add_argument(
+        "--dispersion",
+        type=str.lower,
+        choices=["d2", "d3"],
+        default=None,
+        help=(
+            "Enable DFT-D2 or DFT-D3 dispersion correction (default: None; e.g., d3, d2). "
+            "Do not combine with MLIPs that already account for dispersion (double-counting)"
+        ),
+    )
+    disp_group.add_argument(
+        "--dispersion-damping",
+        type=str.lower,
+        default=None,
+        metavar="SCHEME",
+        help=(
+            "Damping function; only active when --dispersion is set "
+            "(default: 'bj' for d3, 'zero' for d2; e.g., bj, zero, bjm, zerom — d2 only accepts zero)"
+        ),
+    )
+    disp_group.add_argument(
+        "--dispersion-xc",
+        type=str.lower,
+        default="pbe",
+        metavar="XC",
+        help=(
+            "XC functional for dispersion damping parameters; only active when --dispersion "
+            "is set. Must match the underlying MLIP's training functional "
+            "(default: pbe; e.g., pbe, pbesol, revpbe, rpbe, tpss, pbe0)"
+        ),
+    )
+    disp_group.add_argument(
+        "--dispersion-cutoff",
+        type=float,
+        default=None,
+        metavar="ANGSTROM",
+        help=(
+            "Pairwise dispersion cutoff radius in Angstrom with polynomial smoothing; "
+            "only active when --dispersion is set (default: 40 Bohr ~ 21.17 A; e.g., 15.0, 21.17)"
+        ),
     )
 
     all_custom_keys = sorted(
@@ -153,7 +249,7 @@ def _build_mlipadapter_parser(
     )
     custom_group = parser.add_argument_group(
         "MLIP custom overrides",
-        "Model-specific overrides from mlips.json (run `mlipadapter --list` to inspect keys per model).",
+        "Model-specific overrides from mlips.json (run `mlipadapter --list` to inspect keys and defaults per model).",
     )
     for key in all_custom_keys:
         dash_flag = f"--custom-{key.replace('_', '-')}"
@@ -163,7 +259,7 @@ def _build_mlipadapter_parser(
             dest=f"custom__{key}",
             default=None,
             metavar="VALUE",
-            help=f"Override custom['{key}'] for supporting MLIP models",
+            help=f"Override mlips.json custom['{key}'] for models exposing that key",
         )
 
     return parser, all_custom_keys
@@ -177,10 +273,13 @@ def mlipadapter(argv: Sequence[str] | None = None) -> None:
 
     if args.list_models:
         for name, meta in config.items():
-            oses = ",".join(str(x) for x in meta.get("os", ["windows", "macos", "linux"]))
+            oses = ",".join(
+                str(x) for x in meta.get("os", ["windows", "macos", "linux"])
+            )
             devs_raw = meta.get("device", ["cpu", "cuda"])
             devs = ",".join(
-                str(x) for x in (devs_raw if isinstance(devs_raw, list) else [devs_raw])
+                str(x)
+                for x in (devs_raw if isinstance(devs_raw, list) else [devs_raw])
             )
             print(f"{name:<14} os={oses}  device={devs}")
             for k, v in meta.get("custom", {}).items():
@@ -205,7 +304,9 @@ def mlipadapter(argv: Sequence[str] | None = None) -> None:
     if invalid_custom:
         bad = ", ".join(f"--custom-{k.replace('_', '-')}" for k in invalid_custom)
         allowed = (
-            ", ".join(f"--custom-{k.replace('_', '-')}" for k in sorted(allowed_custom))
+            ", ".join(
+                f"--custom-{k.replace('_', '-')}" for k in sorted(allowed_custom)
+            )
             or "none"
         )
         parser.error(
@@ -214,7 +315,9 @@ def mlipadapter(argv: Sequence[str] | None = None) -> None:
         )
 
     if not os.path.exists(args.path):
-        print(f"Error: The specified path does not exist: {args.path}", file=sys.stderr)
+        print(
+            f"Error: The specified path does not exist: {args.path}", file=sys.stderr
+        )
         sys.exit(1)
     if not (os.path.isfile(args.path) or os.path.isdir(args.path)):
         print(
@@ -228,13 +331,21 @@ def mlipadapter(argv: Sequence[str] | None = None) -> None:
     static_adapters = (
         _resolve_static_adapters(args.static, parser) if args.static else None
     )
-    adapter = MLIPAdapter(
-        model_name=args.model,
-        device=args.device,
-        static=static_adapters,
-        custom=custom or None,
-        save_artifacts=args.save_artifacts,
-    )
+    try:
+        adapter = MLIPAdapter(
+            model_name=args.model,
+            device=args.device,
+            static=static_adapters,
+            custom=custom or None,
+            dispersion=args.dispersion,
+            dispersion_damping=args.dispersion_damping,
+            dispersion_xc=args.dispersion_xc,
+            dispersion_cutoff=args.dispersion_cutoff,
+            save_artifacts=args.save_artifacts,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     adapter.setup_env()
 
     run_kwargs: dict[str, Any] = {

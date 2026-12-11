@@ -51,6 +51,22 @@ class TestCLIAndLazyImports(unittest.TestCase):
         self.assertIn("--custom-precision=float32-high", out)
         self.assertIn("${HF_TOKEN}", out)
 
+    def test_mlipadapter_help_documents_dispersion_constraints(self) -> None:
+        """`mlipadapter --help` documents all flags, double-counting, and matching dispersion_xc."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                mlipadapter(["--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        help_text = buf.getvalue()
+        self.assertIn("--dispersion", help_text)
+        self.assertIn("--dispersion-damping", help_text)
+        self.assertIn("--dispersion-xc", help_text)
+        self.assertIn("--dispersion-cutoff", help_text)
+        self.assertIn("only active when --dispersion is set", help_text)
+        self.assertIn("double-counting", help_text)
+        self.assertIn("training functional", help_text)
+
     def test_mlipadapter_requires_positional_path(self) -> None:
         """Missing positional <path> when not using --list exits with code 2."""
         with contextlib.redirect_stderr(io.StringIO()):
@@ -59,7 +75,7 @@ class TestCLIAndLazyImports(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
 
     def test_mlipadapter_rejects_unknown_and_mismatched_custom_flags(self) -> None:
-        """Unknown --custom-* flags and valid custom flags belonging to other models hard-fail."""
+        """Unknown --custom-* flags, mismatched custom flags, and invalid D2 damping hard-fail."""
         with tempfile.TemporaryDirectory() as tmpdir:
             poscar = Path(tmpdir) / "0-Si2.vasp"
             poscar.write_text("dummy", encoding="utf-8")
@@ -77,8 +93,24 @@ class TestCLIAndLazyImports(unittest.TestCase):
                     mlipadapter([str(poscar), "--model", "ORB", "--custom-damping", "BJ"])
             self.assertEqual(ctx_mismatch.exception.code, 2)
 
+            # D2 only supports 'zero' damping
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx_d2:
+                    mlipadapter(
+                        [
+                            str(poscar),
+                            "--model",
+                            "ORB",
+                            "--dispersion",
+                            "d2",
+                            "--dispersion-damping",
+                            "bj",
+                        ]
+                    )
+            self.assertEqual(ctx_d2.exception.code, 2)
+
     def test_mlipadapter_single_file_and_directory_dispatch(self) -> None:
-        """CLI forwards positional path, --custom-<key>, and all optional flags cleanly."""
+        """CLI forwards positional path, --custom-<key>, dispersion options, and all optional flags cleanly."""
         with tempfile.TemporaryDirectory() as tmpdir:
             poscar = os.path.join(tmpdir, "0-Si2.vasp")
             with open(poscar, "w", encoding="utf-8") as f:
@@ -105,6 +137,14 @@ class TestCLIAndLazyImports(unittest.TestCase):
                         "--no-save-artifacts",
                         "--custom-precision",
                         "float64",
+                        "--dispersion",
+                        "d3",
+                        "--dispersion-damping",
+                        "zero",
+                        "--dispersion-xc",
+                        "pbesol",
+                        "--dispersion-cutoff",
+                        "18.5",
                     ]
                 )
 
@@ -113,6 +153,10 @@ class TestCLIAndLazyImports(unittest.TestCase):
                 device="cuda",
                 static=None,
                 custom={"precision": "float64"},
+                dispersion="d3",
+                dispersion_damping="zero",
+                dispersion_xc="pbesol",
+                dispersion_cutoff=18.5,
                 save_artifacts=False,
             )
             mock_adapter.setup_env.assert_called_once_with()
@@ -149,6 +193,10 @@ class TestCLIAndLazyImports(unittest.TestCase):
                 device="cpu",
                 static=None,
                 custom={"model_variant": "custom-variant"},
+                dispersion=None,
+                dispersion_damping=None,
+                dispersion_xc="pbe",
+                dispersion_cutoff=None,
                 save_artifacts=True,
             )
             _, dir_kwargs = mock_dir_adapter.run_on_directory.call_args
