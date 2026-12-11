@@ -98,6 +98,9 @@ include = ["crystall*"]
 "Documentation" = "https://crystall.readthedocs.io"
 "Repository" = "https://github.com/PhasesResearchLab/crystALL"
 
+[project.scripts]
+mlipadapter = "crystall.cli:mlipadapter"
+
 [project.entry-points."crystall.calculators"]
 ALIGNN = "crystall.adapters.alignn:AlignnAdapter"
 MatGL = "crystall.adapters.matgl:MatGLAdapter"
